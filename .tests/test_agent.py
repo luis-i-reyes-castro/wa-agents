@@ -4,7 +4,11 @@ import json
 import pytest
 
 from base64 import b64encode
-from openai import AsyncOpenAI, OpenAI
+from openai import (
+    AsyncOpenAI,
+    LengthFinishReasonError,
+    OpenAI,
+)
 from openai.types.chat import ChatCompletion
 from pydantic import BaseModel
 
@@ -142,6 +146,30 @@ def test_valid_completion_still_uses_sdk_parser( invoke_completion, output_st) :
     assert result.text == text
     if output_st is CompletionOutput :
         assert result.st_output == { "answer" : "ok" }
+
+
+def test_truncated_completion_is_logged_before_sdk_rejects_it(
+    invoke_completion, capsys,
+) :
+    
+    with pytest.raises(LengthFinishReasonError) :
+        invoke_completion({
+            "id" : "gen-truncated", "object" : "chat.completion",
+            "created" : 0, "model" : "openai/gpt-4.1-mini",
+            "choices" : [{
+                "index" : 0, "finish_reason" : "length",
+                "message" : { "role" : "assistant", "content" : '{"answer":' },
+            }],
+            "usage" : {
+                "prompt_tokens" : 100, "completion_tokens" : 256, "total_tokens" : 356,
+            },
+        }, output_st = CompletionOutput)
+    output = capsys.readouterr().out
+    assert "OPENROUTER API OUTPUT" in output
+    assert "gen-truncated" in output
+    assert "openai/gpt-4.1-mini" in output
+    assert '"finish_reason": "length"' in output
+    assert '"completion_tokens": 256' in output
 
 
 def test_structured_parsing_still_rejects_non_strict_tools(invoke_completion) :

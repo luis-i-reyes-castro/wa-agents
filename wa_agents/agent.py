@@ -692,10 +692,11 @@ class Agent (AgentBase) :
             )
         
         self._validate_completion_response(raw_response.http_response)
+        
+        if debug :
+            self.debug_print( "output", raw_response.http_response.json())
+        
         response = cast( ChatCompletion | ParsedChatCompletion, raw_response.parse())
-        
-        self.debug_print( "output", response) if debug else None
-        
         if not response :
             return None
         
@@ -763,10 +764,11 @@ class AsyncAgent (AgentBase) :
             )
         
         self._validate_completion_response(raw_response.http_response)
+        
+        if debug :
+            self.debug_print( "output", raw_response.http_response.json())
+        
         response = cast( ChatCompletion | ParsedChatCompletion, raw_response.parse())
-        
-        self.debug_print( "output", response) if debug else None
-        
         if not response :
             return None
         
