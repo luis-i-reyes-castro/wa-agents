@@ -6,6 +6,7 @@ import os
 
 from abc import ABC
 from base64 import b64encode
+from httpx import Response
 from openai import (
     AsyncOpenAI,
     OpenAI,
@@ -16,7 +17,10 @@ from openai.types.chat import (
 )
 from pathlib import Path
 from pydantic import BaseModel
-from re import match
+from re import (
+    match,
+    sub,
+)
 from typing import (
     Any,
     Callable,
@@ -270,6 +274,16 @@ class AgentBase (ABC) :
         
         if isinstance( data, BaseModel) :
             data = data.model_dump( mode = "json")
+        elif isinstance( data, dict) :
+            output_st = data.get("response_format")
+            if (
+                ( isinstance( output_st, type)          ) and
+                ( issubclass( output_st, BaseModel)     )
+            ) :
+                data = {
+                    **(data),
+                    "response_format" : output_st.model_json_schema(),
+                }
         
         print_sep()
         print(write_to_json_string( data, redact_data_uris = True))
@@ -453,6 +467,76 @@ class AgentBase (ABC) :
         
         return resp_req_parms, parse_mode
     
+    def _validate_completion_response(
+        self,
+        response : Response,
+    ) -> None :
+        """
+        Reject provider errors before SDK parsing, without logging raw response bodies.
+        """
+        try :
+            payload = response.json()
+        except ValueError :
+            raise RuntimeError(
+                f"In {here()}: OpenRouter returned non-JSON completion data "
+                f"(HTTP {response.status_code})."
+            ) from None
+        
+        if not isinstance( payload, dict) :
+            raise RuntimeError(
+                f"In {here()}: OpenRouter returned a non-object completion "
+                f"(HTTP {response.status_code})."
+            )
+        
+        error   = payload.get("error")
+        choices = payload.get("choices")
+        if (
+            ( error is None              ) and
+            ( isinstance( choices, list) ) and
+            ( bool(choices)              )
+        ) :
+            return
+        
+        details = {
+            "http_status" : response.status_code,
+            "request_id"  : response.headers.get("x-request-id"),
+            "id"          : payload.get("id"),
+            "model"       : self.model,
+        }
+        
+        if isinstance( error, dict) :
+            details.update(
+                { key : error.get(key) for key in ( "code", "message" ) }
+            )
+            metadata = error.get("metadata")
+            if isinstance( metadata, dict) :
+                details["provider_name"] = metadata.get("provider_name")
+        
+        elif isinstance( error, str) :
+            details["message"] = error
+        
+        # Never include metadata.raw, request payloads, or arbitrary nested fields.
+        for key, value in list(details.items()) :
+            
+            if not isinstance( value, ( str, int, float)) :
+                del details[key]
+                continue
+            
+            value = str(value).replace( self.api_key, "<redacted>")
+            value = sub( r"(?i)\bBearer\s+\S+", "Bearer <redacted>", value)
+            value = sub( r"\bsk-[A-Za-z0-9_-]+", "<redacted>", value)
+            details[key] = value[:600]
+        
+        raise RuntimeError(
+            f"In {here()}: OpenRouter returned {
+                "an error" if ( error is not None ) else "no completion choices"
+            }: {
+                write_to_json_string(
+                    details, indent = None, redact_data_uris = True,
+                )
+            }"
+        )
+    
     def collect_response(
         self,
         response  : ChatCompletion | ParsedChatCompletion,
@@ -599,15 +683,16 @@ class Agent (AgentBase) :
         )
         
         if not parse_mode :
-            response = cast(
-                ChatCompletion,
-                self.client.chat.completions.create(**resp_req_parms),
+            raw_response = self.client.chat.completions.with_raw_response.create(
+                **(resp_req_parms),
             )
         else :
-            response = cast(
-                ParsedChatCompletion,
-                self.client.chat.completions.parse(**resp_req_parms),
+            raw_response = self.client.chat.completions.with_raw_response.parse(
+                **(resp_req_parms),
             )
+        
+        self._validate_completion_response(raw_response.http_response)
+        response = cast( ChatCompletion | ParsedChatCompletion, raw_response.parse())
         
         self.debug_print( "output", response) if debug else None
         
@@ -669,15 +754,16 @@ class AsyncAgent (AgentBase) :
         )
         
         if not parse_mode :
-            response = cast(
-                ChatCompletion,
-                await self.client.chat.completions.create(**resp_req_parms),
+            raw_response = await self.client.chat.completions.with_raw_response.create(
+                **(resp_req_parms),
             )
         else :
-            response = cast(
-                ParsedChatCompletion,
-                await self.client.chat.completions.parse(**resp_req_parms),
+            raw_response = await self.client.chat.completions.with_raw_response.parse(
+                **(resp_req_parms),
             )
+        
+        self._validate_completion_response(raw_response.http_response)
+        response = cast( ChatCompletion | ParsedChatCompletion, raw_response.parse())
         
         self.debug_print( "output", response) if debug else None
         

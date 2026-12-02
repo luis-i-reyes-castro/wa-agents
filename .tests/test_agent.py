@@ -1,14 +1,161 @@
-from base64 import b64encode
-
+import asyncio
+import httpx
+import json
 import pytest
 
+from base64 import b64encode
+from openai import AsyncOpenAI, OpenAI
 from openai.types.chat import ChatCompletion
+from pydantic import BaseModel
 
-from wa_agents.agent import AgentBase
+from wa_agents.agent import Agent, AgentBase, AsyncAgent
 from wa_agents.case_handler_models import (
     HumanUserContentMsg,
     MediaObject,
 )
+
+
+class CompletionOutput (BaseModel) :
+    
+    answer : str
+
+
+@pytest.fixture(params = [ False, True ], ids = [ "sync", "async" ])
+def invoke_completion( request, monkeypatch) :
+    
+    monkeypatch.setenv( "OPENROUTER_API_KEY", "test-secret-api-key")
+    
+    def invoke( body, *, output_st = None, tools = None, status = 200) :
+        
+        calls = []
+        
+        def respond(http_request) :
+            
+            calls.append(http_request)
+            if isinstance( body, str) :
+                return httpx.Response( status, text = body)
+            return httpx.Response(
+                status, json = body, headers = { "x-request-id" : "request-test" },
+            )
+        
+        transport = httpx.MockTransport(respond)
+        agent_type = AsyncAgent if request.param else Agent
+        agent = agent_type( "test", "openai/gpt-5-mini")
+        agent.tools = tools or []
+        kwargs = { "context" : [], "output_st" : output_st, "debug" : True }
+        
+        async def run_async() :
+            
+            async with AsyncOpenAI(
+                api_key = "test-secret-api-key",
+                http_client = httpx.AsyncClient(transport = transport),
+                max_retries = 0,
+            ) as client :
+                monkeypatch.setattr( "wa_agents.agent.AsyncOpenAI", lambda **kw : client)
+                return await agent.get_response(**(kwargs))
+        
+        if request.param :
+            result = asyncio.run(run_async())
+        else :
+            with OpenAI(
+                api_key = "test-secret-api-key",
+                http_client = httpx.Client(transport = transport),
+                max_retries = 0,
+            ) as client :
+                monkeypatch.setattr( "wa_agents.agent.OpenAI", lambda **kw : client)
+                result = agent.get_response(**(kwargs))
+        
+        assert len(calls) == 1
+        return result
+    
+    return invoke
+
+
+@pytest.mark.parametrize( "output_st", [ None, "json", CompletionOutput ])
+@pytest.mark.parametrize( "choices", [ {}, { "choices" : None }, { "choices" : [] } ])
+def test_completion_without_choices( invoke_completion, output_st, choices) :
+    
+    with pytest.raises( RuntimeError, match = "no completion choices") as caught :
+        invoke_completion( choices, output_st = output_st)
+    assert "request-test" in str(caught.value)
+    assert "In AgentBase._validate_completion_response:" in str(caught.value)
+
+
+@pytest.mark.parametrize( "output_st", [ None, CompletionOutput ])
+def test_http_200_provider_error_is_bounded_and_redacted( invoke_completion, output_st) :
+    
+    body = {
+        "id" : "gen-test", "choices" : None,
+        "error" : {
+            "code" : 502,
+            "message" : (
+                "Provider unavailable test-secret-api-key Bearer private-token "
+                "sk-or-v1-private " + "x" * 1000
+            ),
+            "metadata" : {
+                "provider_name" : "Test Provider",
+                "raw" : "private raw provider payload",
+            },
+        },
+        "messages" : [ "private customer prompt" ],
+    }
+    with pytest.raises( RuntimeError, match = "OpenRouter returned an error") as caught :
+        invoke_completion( body, output_st = output_st)
+    error = str(caught.value)
+    assert "502" in error
+    assert "Test Provider" in error
+    assert "Provider unavailable" in error
+    assert "gen-test" in error
+    assert "request-test" in error
+    assert "<redacted>" in error
+    for private in (
+        "test-secret-api-key", "private-token", "sk-or-v1-private",
+        "private raw provider payload", "private customer prompt",
+    ) :
+        assert private not in error
+    assert len(error) < 1000
+
+
+@pytest.mark.parametrize( "body, reason", [
+    ( "<html>private gateway error</html>", "non-JSON" ),
+    ( [], "non-object" ),
+])
+def test_invalid_completion_body( invoke_completion, body, reason) :
+    
+    with pytest.raises( RuntimeError, match = reason) as caught :
+        invoke_completion( body, output_st = CompletionOutput)
+    assert "private gateway error" not in str(caught.value)
+
+
+@pytest.mark.parametrize( "output_st", [ None, "json", CompletionOutput ])
+def test_valid_completion_still_uses_sdk_parser( invoke_completion, output_st) :
+    
+    text = json.dumps({ "answer" : "ok" })
+    result = invoke_completion({
+        "id" : "gen-test", "object" : "chat.completion",
+        "created" : 0, "model" : "openai/gpt-5-mini",
+        "choices" : [{
+            "index" : 0, "finish_reason" : "stop",
+            "message" : { "role" : "assistant", "content" : text },
+        }],
+    }, output_st = output_st)
+    assert result.text == text
+    if output_st is CompletionOutput :
+        assert result.st_output == { "answer" : "ok" }
+
+
+def test_structured_parsing_still_rejects_non_strict_tools(invoke_completion) :
+    
+    with pytest.raises( ValueError, match = "is not strict") :
+        invoke_completion(
+            {}, output_st = CompletionOutput,
+            tools = [{
+                "type" : "function",
+                "function" : {
+                    "name" : "lookup", "parameters" : { "type" : "object" },
+                },
+            }],
+        )
 
 
 def build_agent() -> AgentBase :
