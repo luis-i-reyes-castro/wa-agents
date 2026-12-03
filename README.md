@@ -71,7 +71,7 @@ Apply `wa_agents/sql/abc_DDL.sql` to a new PostgreSQL 15+ database with `pgcrypt
 Types, domains, tables, and encryption functions are schema-qualified under `wa_agents`.
 The DDL's `enable_rls` boolean defaults to `FALSE`; set it to `TRUE` for a Supabase initialization that requires RLS.
 False preserves existing RLS settings, and true requires appropriate runtime policies or bypass/ownership in addition to SQL grants.
-The canonical DDL can be reapplied at the same schema version; use the intentionally Git-ignored `wa_agents/sql/.migrations/` scripts to upgrade existing schemas.
+The canonical DDL can be reapplied at the same schema version; use the version-controlled `wa_agents/sql/.migrations/` scripts to upgrade existing schemas.
 Apply the schema-names and durable-queue migrations before deploying the ECS recovery changes, with affected services stopped.
 The former preserves the shared public domain and encryption functions for other schemas that use them.
 
@@ -645,11 +645,10 @@ Ordinary WhatsApp cases retain one open case per contact and their per-contact n
 To read an invocation manifest, call `get_case_manifest(case_id, contact, invocation=invocation_id)` on either storage adapter.
 Direct storage callers can create an invocation through `insert_case_manifest(..., invocation_handler_key=handler_key)`.
 
-For existing installations, stop affected services and apply `wa_agents/sql/.migrations/2026-11-25_1_case_handler_invocations.sql` before deploying the package and updated consumer together.
 Execute the entire file as one batch on one connection, preserving its explicit `BEGIN` through `COMMIT`; do not run selected statements separately or use a runner that splits them across transactions or sessions.
 The cleanup uses a session-local temporary table with `ON COMMIT DROP`, so committing before the cleanup removes that table and causes error `42P01`.
 If execution fails, inspect the actual tables, columns, constraints, indexes, and remaining cleanup candidates before retrying. This one-time migration is not safely repeatable, and earlier statements may already have committed if the runner split the batch.
-The migration directory is intentionally Git-ignored; transfer that script separately.
+That script is version controlled in `wa_agents/sql/.migrations/`.
 The migration retains WhatsApp records and removes only verified legacy IECED per-request contacts and their dependent audit data.
 It does not activate or remove the shared phone registration.
 

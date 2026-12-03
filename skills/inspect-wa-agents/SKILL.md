@@ -6,16 +6,18 @@ description: Inspect the wa-agents Python package as read-only scaffolding for c
 # Inspect wa-agents
 
 Treat `~/wa-agents` source and schema as read-only scaffolding.
-Read the current implementation to understand its contracts, then keep authorized changes in the consumer repository. If the task requires a package or package-schema change, switch
-to `../maintain-wa-agents/SKILL.md` before editing.
+Read the current implementation to understand its contracts, then keep authorized changes in the consumer repository.
+If the task requires a package or package-schema change, switch to `../maintain-wa-agents/SKILL.md` before editing.
 Never print database URLs, access tokens, full raw payloads, WABA IDs, or phone numbers.
 
 ## Establish Context
 
 1. Read `~/vscode/AGENTS.md`, the consumer repository's `README.md`, and `~/wa-agents/README.md`.
-2. Check `git status --short --branch` in every repository being inspected. Preserve user work and leave agent edits unstaged.
+2. Check `git status --short --branch` in every repository being inspected.
+   Preserve user work and leave agent edits unstaged.
 3. Identify the consumer, target environment, handler key, business display phone number, contact WhatsApp ID, and approximate event time as applicable.
-4. Read both the consumer call site and the current `wa-agents` implementation of every interface it uses. Inspect `wa_agents/sql/abc_DDL.sql` with persistence code.
+4. Read both the consumer call site and the current `wa-agents` implementation of every interface it uses.
+   Inspect `wa_agents/sql/abc_DDL.sql` with persistence code.
 5. For deployed Sofia inspection, read `~/sofia-server/skills/inspect-sofia-runtime/SKILL.md` and use its bounded, redacted tools.
 
 ## Use the Package as Scaffolding
@@ -37,8 +39,8 @@ psql "$DATABASE_URL" \
 ```
 
 When running from another repository, use the absolute path under `~/wa-agents`.
-Load database credentials without printing them. Keep the transaction and inspection
-read-only, and treat message contents and identifiers as sensitive.
+Load database credentials without printing them.
+Keep the transaction and inspection read-only, and treat message contents and identifiers as sensitive.
 
 Interpret all three result sections together:
 - Review every case's route, open state, current FSM state, snapshot coverage, and contact lease.
@@ -60,8 +62,7 @@ psql "$DATABASE_URL" \
 ```
 
 When running from another repository, use the absolute path under `~/wa-agents`.
-The script reads `ENCRYPTION_KEY` directly from the client environment and decrypts
-Flow data only in the query result; it never prints the Flow token.
+The script reads `ENCRYPTION_KEY` directly from the client environment and decrypts Flow data only in the query result; it never prints the Flow token.
 Do not pass the key with `-v`, put it in the script, or commit it.
 Treat decrypted customer data as sensitive, and do not redirect, retain, or share the output.
 A wrong key stops the script at the first failed decryption.

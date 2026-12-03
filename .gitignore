@@ -2,4 +2,3 @@ __pycache__/
 *.egg-info/
 *.env
 postgres-language-server.jsonc
-wa_agents/sql/.migrations
