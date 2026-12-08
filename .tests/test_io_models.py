@@ -12,6 +12,8 @@ from wa_agents.io_models import (
     WhatsApp_IB_Message,
     WhatsApp_IB_MessageEcho,
     WhatsApp_IB_Payload,
+    WhatsApp_IB_Profile,
+    WhatsApp_IB_SecurityEvent,
     WhatsApp_OB_InteractiveOptionsBodyObject,
     WhatsApp_OB_InteractiveOptionsButtonEntry,
     WhatsApp_OB_InteractiveOptionsButtons,
@@ -1029,6 +1031,81 @@ def test_inbound_unsupported_message() -> None :
         message.errors[0].error_data.details ==
         "Message type is currently not supported."
     )
+
+
+@pytest.mark.parametrize( "name", [ " Customer", " ", "", "\tCustomer\n" ])
+def test_profile_preserves_unrestricted_display_name( name : str) -> None :
+    
+    assert WhatsApp_IB_Profile( name = name).name == name
+
+
+@pytest.mark.parametrize( "message_type", [ "interactive", "image", "text" ])
+def test_inbound_error_can_replace_message_content( message_type : str) -> None :
+    
+    data = {
+        "from"      : "test-sender",
+        "id"        : "wamid.error",
+        "timestamp" : "1796742123",
+        "type"      : message_type,
+        "errors"    : [ {
+            "code"       : 131000,
+            "title"      : "Something went wrong",
+            "error_data" : { "details" : "Unsupported webhook payload" },
+        } ],
+    }
+    message = WhatsApp_IB_Message.model_validate(data)
+    assert message.errors[0].code == 131000
+    dumped = message.model_dump( mode = "json", exclude_none = True)
+    assert dumped["errors"] == data["errors"]
+    
+    data["errors"] = []
+    with pytest.raises( ValidationError, match = "is missing") :
+        WhatsApp_IB_Message.model_validate(data)
+    
+    data["errors"] = [ { "code" : "invalid" } ]
+    with pytest.raises(ValidationError) :
+        WhatsApp_IB_Message.model_validate(data)
+
+
+def test_system_notification_preserves_identity_details() -> None :
+    
+    data = {
+        "from"      : "old-sender",
+        "id"        : "wamid.system",
+        "timestamp" : "1796742123",
+        "type"      : "system",
+        "system"    : {
+            "type"             : "user_changed_number",
+            "body"             : "Customer changed their phone number",
+            "wa_id"            : "new-sender",
+            "user_id"          : "EC.new",
+            "previous_user_id" : "EC.old",
+        },
+    }
+    message = WhatsApp_IB_Message.model_validate(data)
+    assert message.user == "old-sender"
+    assert message.system.model_dump() == data["system"]
+    
+    del data["system"]
+    with pytest.raises( ValidationError, match = "is missing") :
+        WhatsApp_IB_Message.model_validate(data)
+
+
+def test_security_event_uses_its_own_value_model() -> None :
+    
+    value = { "event" : "PIN_RESET_SUCCESS", "display_phone_number" : "test-phone" }
+    data = { "entry" : [ {
+        "id"      : "test-waba",
+        "changes" : [ { "field" : "security", "value" : value } ],
+    } ] }
+    payload = WhatsApp_IB_Payload.model_validate(data)
+    event = payload.entry[0].changes[0].value
+    assert isinstance( event, WhatsApp_IB_SecurityEvent)
+    assert event.model_dump() == value
+    
+    del value["display_phone_number"]
+    with pytest.raises(ValidationError) :
+        WhatsApp_IB_Payload.model_validate(data)
 
 
 def test_document_message_echo() -> None :

@@ -13,6 +13,8 @@ import threading
 import unittest
 
 from datetime import UTC, datetime
+from psycopg.types.json import Jsonb
+from pydantic import ValidationError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -169,6 +171,111 @@ class RuntimeDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         # Listener has no fallback, worker does: this must still be claimable.
         claimed = await self.worker_queue.claim_next([ "ecs-test" ])
         self.assertIsNotNone(claimed)
+
+    async def test_notification_and_profile_payloads(self) -> None :
+        
+        for is_async in ( False, True ) :
+            queue = (
+                self.listener_queue if is_async else WhatsAppDatabaseQueue(DATABASE_URL)
+            )
+            for kind in ( "system", "error", "security", "profile" ) :
+                with self.subTest( is_async = is_async, kind = kind) :
+                    payload = self.payload()
+                    change  = payload["entry"][0]["changes"][0]
+                    value   = change["value"]
+                    message = value["messages"][0]
+                    if kind == "system" :
+                        del message["text"]
+                        message.update({
+                            "type"   : "system",
+                            "system" : {
+                                "type"             : "user_changed_number",
+                                "wa_id"            : "test-new-number",
+                                "user_id"          : "EC.new",
+                                "previous_user_id" : "EC.old",
+                            },
+                        })
+                    elif kind == "error" :
+                        del message["text"]
+                        message.update({
+                            "type"   : "interactive",
+                            "errors" : [ {
+                                "code"       : 131000,
+                                "title"      : "Something went wrong",
+                                "error_data" : {
+                                    "details" : "Unsupported webhook payload",
+                                },
+                            } ],
+                        })
+                    elif kind == "security" :
+                        change.update({
+                            "field" : "security",
+                            "value" : {
+                                "event"                : "PIN_RESET_SUCCESS",
+                                "display_phone_number" : self.number,
+                            },
+                        })
+                    else :
+                        value["contacts"] = [ {
+                            "wa_id"   : message["from"],
+                            "profile" : { "name" : " " },
+                        } ]
+                    
+                    for duplicate in ( False, True ) :
+                        result = (
+                            await queue.enqueue(payload) if is_async else
+                            await asyncio.to_thread( queue.enqueue, payload)
+                        )
+                        self.assertEqual(
+                            result["enqueued"], kind == "profile" and not duplicate,
+                        )
+                    raw = self.db.execute(
+                        "SELECT id, validated, errors FROM wa_agents.api_inbound_payloads "
+                        "WHERE data_raw = %s", ( Jsonb(payload), ),
+                    ).fetchone()
+                    self.assertEqual( raw[1:], ( True, None ))
+                    stored = self.db.execute(
+                        "SELECT msg_type, msg_data FROM wa_agents.api_inbound_messages "
+                        "WHERE payload = %s", ( raw[0], ),
+                    ).fetchall()
+                    if kind == "security" :
+                        self.assertEqual( stored, [])
+                    else :
+                        self.assertEqual( len(stored), 1)
+                        self.assertEqual( stored[0][0], message["type"])
+                        content = "errors" if kind == "error" else message["type"]
+                        self.assertEqual( stored[0][1][content], message[content])
+                    self.assertFalse(result["stored"])
+        
+        self.assertEqual( len(self.rows()), 2)
+        profile = self.db.execute(
+            "SELECT p.profile_name FROM wa_agents.api_contact_profiles p "
+            "JOIN wa_agents.api_contacts c ON c.id = p.contact "
+            "WHERE c.phone_number = %s", ( self.phone, ),
+        ).fetchall()
+        self.assertEqual( profile, [ ( " ", ) ])
+
+    async def test_invalid_payload_remains_auditable(self) -> None :
+        
+        for is_async in ( False, True ) :
+            payload = self.payload()
+            message = payload["entry"][0]["changes"][0]["value"]["messages"][0]
+            message["type"] = "interactive"
+            del message["text"]
+            with self.assertRaises(ValidationError) :
+                if is_async :
+                    await self.listener_queue.enqueue(payload)
+                else :
+                    queue = WhatsAppDatabaseQueue(DATABASE_URL)
+                    await asyncio.to_thread( queue.enqueue, payload)
+            raw = self.db.execute(
+                "SELECT validated, contact, errors FROM wa_agents.api_inbound_payloads "
+                "WHERE data_raw = %s", ( Jsonb(payload), ),
+            ).fetchone()
+            self.assertEqual( raw[:2], ( False, None ))
+            self.assertTrue(raw[2])
+        
+        self.assertEqual( self.rows(), [])
 
     async def test_retry_repairs_preexisting_partial_ingestion(self) :
         payload = self.payload()

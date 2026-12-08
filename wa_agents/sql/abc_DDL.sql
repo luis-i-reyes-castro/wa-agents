@@ -44,7 +44,8 @@ IF to_regtype('wa_agents.t_whatsapp_message') IS NULL THEN
   'media_placeholder',
   'revoke',
   'errors',
-  'unsupported'
+  'unsupported',
+  'system'
 );
 END IF;
 IF to_regtype('wa_agents.t_whatsapp_status') IS NULL THEN

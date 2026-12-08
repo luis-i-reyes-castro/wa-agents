@@ -526,6 +526,12 @@ class WhatsAppDatabaseQueue :
                     )
                     if not message_row :
                         message_row = self.storage.get_inbound_message(message.id)
+                    # Notifications remain auditable without invoking a chatbot.
+                    if (
+                        ( message.type == "system" ) or
+                        ( message.errors           )
+                    ) :
+                        continue
                     if (
                         message_row                                  and
                         ( message_row["contact"] == contact["id"]  ) and
@@ -1152,6 +1158,12 @@ class AsyncWhatsAppDatabaseQueue :
                     )
                     if not message_row :
                         message_row = await self.storage.get_inbound_message(message.id)
+                    # Notifications remain auditable without invoking a chatbot.
+                    if (
+                        ( message.type == "system" ) or
+                        ( message.errors           )
+                    ) :
+                        continue
                     if (
                         message_row                                  and
                         ( message_row["contact"] == contact["id"]  ) and

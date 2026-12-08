@@ -262,6 +262,10 @@ An example container recipe is available at [`docs/Dockerfile.fastapi`](docs/Doc
 ## Recovery and health
 
 Webhook auditing is durable even when validation fails.
+Sender display names are preserved verbatim, including whitespace.
+Messages carrying Meta errors may omit their usual content object; they and `system` notifications are persisted without entering the chatbot queue.
+System identity-change details are retained without automatically merging or renaming contacts.
+Phone `security` events are validated and retained in the raw payload audit without invoking a handler.
 Normalization, message insertion, and enqueueing share a transaction under a payload-row lock; an identical retry resumes an incomplete payload.
 Worker handler database ingestion and its delayed reply deadline also commit together.
 `ingested_at` and `response_due_at` distinguish pending ingestion from a recoverable response, and a successful newer ingestion replaces or cancels the previous deadline.

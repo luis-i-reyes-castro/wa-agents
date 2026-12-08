@@ -16,6 +16,8 @@ from pydantic import (
     Field,
     HttpUrl,
     ValidationError,
+    ValidationInfo,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -173,6 +175,7 @@ type WhatsAppMessageType = Literal[
     "revoke",
     "errors",
     "unsupported",
+    "system",
 ]
 """ WhatsApp Message Type """
 
@@ -395,10 +398,12 @@ class WhatsApp_IB_Profile (BaseModel) :
     WhatsApp contact profile corresponding to message sender (NOT CONTACT CARD)
         `name`     : "<display name>"
         `username` : "<username>" | null
+    NOTE:
+        We preserve the sender's name verbatim, including leading or only whitespace.
     """
     model_config = ConfigDict( frozen = True)
     
-    name     : NE_str
+    name     : str
     username : WhatsAppIdentity | None = None
 
 class WhatsApp_IB_Contact (BaseModel) :
@@ -708,6 +713,19 @@ class WhatsApp_IB_Button (BaseModel) :
     payload : NE_str
     text    : NE_str
 
+class WhatsApp_IB_System (BaseModel) :
+    """
+    WhatsApp system notification, including customer identity changes.
+    Preserve event-specific fields without applying identity changes automatically.
+    """
+    model_config = ConfigDict( extra = "allow", frozen = True)
+    
+    type             : NE_str
+    body             : str | None = None
+    wa_id            : WhatsAppIdentity | None = None
+    user_id          : WhatsAppIdentity | None = None
+    previous_user_id : WhatsAppIdentity | None = None
+
 class WhatsApp_IB_Message (BaseModel) :
     """
     WhatsApp message payload
@@ -725,6 +743,7 @@ class WhatsApp_IB_Message (BaseModel) :
         `reaction`    : `WhatsApp_IB_Reaction`  | null
         `text`        : `WhatsAppText`          | null
         `unsupported` : `WhatsApp_IB_UnsupportedData` | null
+        `system`      : `WhatsApp_IB_System`          | null
         
         `audio`       : `WhatsApp_IB_MediaData` | null
         `document`    : `WhatsApp_IB_MediaData` | null
@@ -762,6 +781,7 @@ class WhatsApp_IB_Message (BaseModel) :
     text        : WhatsAppText          | None = None
     template    : dict[ str, Any]       | None = None
     unsupported : WhatsApp_IB_UnsupportedData | None = None
+    system      : WhatsApp_IB_System          | None = None
     
     audio       : WhatsApp_IB_MediaData | None = None
     document    : WhatsApp_IB_MediaData | None = None
@@ -779,11 +799,12 @@ class WhatsApp_IB_Message (BaseModel) :
             )
         
         if not (
-            getattr( self, self.type, None) or
+            ( getattr( self, self.type, None)                     ) or
+            ( self.errors                                         ) or
             ( self.type in { "media_placeholder", "unsupported" } )
         ) :
             raise ValueError(
-                f"Received {self.__class__.__name__} has field 'type' = '{self.type}' "
+                f"In {here()}: {self.__class__.__name__} has type '{self.type}' "
                 f"but field '{self.type}' is missing"
             )
         
@@ -1050,6 +1071,15 @@ class WhatsApp_IB_FlowEvent (BaseModel) :
     
     event   : NE_str
     flow_id : NumericID | None = None
+
+class WhatsApp_IB_SecurityEvent (BaseModel) :
+    """
+    Phone security notification retained in the raw webhook audit.
+    """
+    model_config = ConfigDict( extra = "allow", frozen = True)
+    
+    event                : NE_str
+    display_phone_number : WhatsAppIdentity
 
 class WhatsApp_IB_AccountRestriction (BaseModel) :
     """
@@ -1410,6 +1440,7 @@ class WhatsApp_IB_Change (BaseModel) :
         `value` :
             `WhatsApp_IB_AccountUpdate`            |
             `WhatsApp_IB_FlowEvent`                |
+            `WhatsApp_IB_SecurityEvent`            |
             `WhatsApp_IB_PartnerUpdate`            |
             `WhatsApp_IB_PhoneLinkUpdate`          |
             `WhatsApp_IB_PhoneNumberRemovedUpdate` |
@@ -1418,6 +1449,7 @@ class WhatsApp_IB_Change (BaseModel) :
         `field` :
             `account_update`     : Partner account and app updates
             `flows`              : Flow status, endpoint-health, and client-error events
+            `security`           : Phone security events, retained for audit only
             `messages`           : Regular inbound messages
             `smb_message_echoes` : Human-originated outbound messages (mobile app)
             `history`            : Historical conversation synchronization chunks
@@ -1426,23 +1458,45 @@ class WhatsApp_IB_Change (BaseModel) :
     
     model_config = ConfigDict( frozen = True)
     
+    field : Literal[
+        "account_update",
+        "flows",
+        "history",
+        "messages",
+        "security",
+        "smb_app_state_sync",
+        "smb_message_echoes",
+    ]
     value : (
-        WhatsApp_IB_AccountUpdate           |
+        WhatsApp_IB_AccountUpdate            |
         WhatsApp_IB_FlowEvent                |
+        WhatsApp_IB_SecurityEvent            |
         WhatsApp_IB_PartnerUpdate            |
         WhatsApp_IB_PhoneLinkUpdate          |
         WhatsApp_IB_PhoneNumberRemovedUpdate |
         WhatsApp_IB_WebhookConfigUpdate      |
         WhatsApp_IB_Value
     )
-    field : Literal[
-                "account_update",
-                "flows",
-                "history",
-                "messages",
-                "smb_app_state_sync",
-                "smb_message_echoes",
-            ]
+    
+    @field_validator( "value", mode = "before")
+    @classmethod
+    def parse_value(
+        cls,
+        value : Any,
+        info  : ValidationInfo,
+    ) -> Any :
+        
+        # Select the known webhook shape before trying unrelated union branches.
+        model = {
+            "flows"              : WhatsApp_IB_FlowEvent,
+            "security"           : WhatsApp_IB_SecurityEvent,
+            "history"            : WhatsApp_IB_Value,
+            "messages"           : WhatsApp_IB_Value,
+            "smb_app_state_sync" : WhatsApp_IB_Value,
+            "smb_message_echoes" : WhatsApp_IB_Value,
+        }.get(info.data.get("field"))
+        
+        return model.model_validate(value) if model else value
     
     @model_validator( mode = "after")
     def validate(self) -> Self :
