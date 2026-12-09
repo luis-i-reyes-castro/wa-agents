@@ -9,7 +9,7 @@ It gives you reusable building blocks for:
 - media storage in S3-compatible buckets,
 - idempotent ingestion,
 - multi-turn orchestration,
-- optional LLM calls (text, images, tools, structured output).
+- optional LLM calls (text, images, audio, tools, structured output).
 
 This README is based on:
 - [`da-assistant`](https://github.com/luis-i-reyes-castro/da-assistant) (multi-turn + tools + image flow),
@@ -785,6 +785,91 @@ resp = await agent.get_response(
     load_imgs = True,
 )
 ```
+
+### 5) Voice note transcription
+
+Pass `load_audio = True` to include audio bytes in the selected agent's chat-completion request.
+Both `Agent` and `AsyncAgent` default to `load_audio = False`, which leaves only the media placeholder in context and sends no audio bytes.
+The flag is independent of `load_imgs`.
+As with images, requesting audio loading without any populated audio content raises `ValueError`.
+
+Use a dedicated agent with an audio-input model and a transcription prompt, and pass only the voice notes you want transcribed:
+```python
+from wa_agents.agent import AsyncAgent
+from wa_agents.case_handler_models import (
+    HumanUserContentMsg,
+    load_media,
+)
+
+transcriber = AsyncAgent( "transcriber", "google/gemini-3-flash-preview")
+transcriber.prompts = [
+    "Transcribe the audio verbatim in its original language. Return only the transcript.",
+]
+media   = load_media("tests/note.ogg")
+context = [ HumanUserContentMsg( media = media) ]
+
+resp = await transcriber.get_response( context = context, load_audio = True)
+# Here `resp.text` contains the transcript when a response is returned.
+```
+
+The caller manages saving or forwarding the transcript to other agents; source messages are unchanged.
+Other agents can read the context with the default `load_audio = False`.
+Audio is sent as base64 `input_audio` in the same request, with no separate transcription call.
+The provider must support the attachment's format (for example, OGG voice notes); this package does not convert audio formats.
+See [OpenRouter's audio input documentation](https://openrouter.ai/docs/guides/overview/multimodal/audio#supported-audio-input-formats).
+
+Common audio-input models to use with a transcription prompt:
+
+- [`google/gemini-3-flash-preview`](https://openrouter.ai/google/gemini-3-flash-preview): Gemini's fast multimodal model with audio input and text output.
+- [`openai/gpt-audio-mini`](https://openrouter.ai/openai/gpt-audio-mini): the smaller GPT Audio model.
+- [`mistralai/voxtral-small-24b-2507`](https://openrouter.ai/mistralai/voxtral-small-24b-2507): a model designed for speech transcription, translation, and audio understanding.
+
+### 6) Dedicated speech-to-text endpoint
+
+`TranscriptionAgent` and `AsyncTranscriptionAgent` inherit the shared agent configuration and call OpenRouter's [`/audio/transcriptions`](https://openrouter.ai/docs/guides/overview/multimodal/stt) endpoint through `transcribe()`.
+Use one public STT model; chat-completion fallback lists are not supported by these subclasses.
+The existing `Agent` / `AsyncAgent` recipe above remains available for audio-input chat models.
+
+Pass one populated voice-note message or a list in chronological order:
+```python
+from wa_agents.agent import AsyncTranscriptionAgent
+
+transcriber = AsyncTranscriptionAgent( "transcriber", "openai/gpt-4o-mini-transcribe")
+
+# One voice note:
+resp = await transcriber.transcribe(voice_note)
+
+# Alternatively, a sequence of voice notes:
+resp = await transcriber.transcribe([ note_1, note_2 ])
+# resp.text contains the ordered transcripts separated by blank lines.
+```
+
+Synchronous code uses `TranscriptionAgent` and omits `await`.
+No transcription prompt or `load_audio` flag is needed: calling `transcribe()` explicitly submits audio.
+Loaded chat prompts and tools are not sent to the STT endpoint.
+`origin` and `debug` are optional keyword arguments; debug input hides base64 audio.
+Post-processors apply to the combined transcript.
+
+The method validates every message's audio bytes before making network requests, then checks the selected model against the [public STT catalog](https://openrouter.ai/api/v1/audio/transcriptions/models).
+The catalog is cached in the process for one hour and shared by both subclasses.
+A model absent from the catalog raises `ValueError` before any audio upload; private and BYOK-only models are excluded from this public catalog and therefore cannot be used through these subclasses.
+Catalog failures stop the call without uploading audio or caching the failure.
+
+Each clip is transcribed in a separate request, sequentially, with no shared audio context or format conversion.
+OGG is passed through as `ogg`; the selected provider must support the actual codec.
+A failed request stops the sequence and raises an exception; earlier clips may already have been billed, so retrying the entire list can repeat those charges.
+Source messages are unchanged, and the returned `AssistantMsg.context` contains their available IDs.
+
+The returned `AssistantMsg` includes combined usage and cost even if all clips contain silence (`resp.text` is then `None`).
+STT input/output token counts map to the existing prompt/completion token fields; unreported token counts use zero for compatibility with the existing storage schema.
+Original per-clip accounting is retained in `resp.usage.transcription_usage`, including duration-based billing.
+Combined `cost` and `seconds` are `None` if any clip omits that value; `usage` is `None` if no clip reports accounting.
+
+Popular dedicated transcription models in the public catalog:
+
+- `openai/gpt-4o-mini-transcribe`
+- `openai/gpt-4o-transcribe`
+- `openai/whisper-1`
 
 ## Case and Storage Behavior (built in)
 

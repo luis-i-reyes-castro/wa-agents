@@ -6,7 +6,13 @@ import os
 
 from abc import ABC
 from base64 import b64encode
-from httpx import Response
+from cachetools import TTLCache
+from copy import deepcopy
+from httpx import (
+    AsyncClient,
+    Client,
+    Response,
+)
 from openai import (
     AsyncOpenAI,
     OpenAI,
@@ -43,6 +49,7 @@ from .case_handler_models import (
     AssistantMsg,
     BasicMsg,
     HumanContentMsg,
+    MediaObject,
     Message,
     OpenRouterCompletionUsage,
     StructuredDataMsg,
@@ -224,31 +231,38 @@ class AgentBase (ABC) :
 
     def validate_get_response_args(
         self,
-        context   : list[Message],
-        load_imgs : bool,
+        context    : list[Message],
+        load_imgs  : bool,
+        load_audio : bool = False,
     ) -> None :
         """
         Validate get_response arguments \\
         Args:
-            context   : Message history to serialize
-            load_imgs : Whether images should be loaded into the request
+            context    : Message history to serialize
+            load_imgs  : Whether images should be loaded into the request
+            load_audio : Whether audio should be loaded into the request
         """
-        has_image_content = any(
-            (
-                isinstance( message, HumanContentMsg)     and
-                message.media                             and
-                message.media.mime.startswith("image")    and
-                isinstance( message.media.content, bytes) and
-                bool(message.media.content)
-            )
-            for message in context
-        )
+        media_flags = ( ( "image", load_imgs), ( "audio", load_audio) )
         
-        if load_imgs and not has_image_content :
-            raise ValueError(
-                f"In {here()}: Requested image loading but "
-                f"no image content was provided."
+        for ( media_type, enabled) in media_flags :
+            if not enabled :
+                continue
+            
+            has_content = any(
+                (
+                    ( isinstance( message, HumanContentMsg)           ) and
+                    ( message.media                                   ) and
+                    ( message.media.mime.startswith(f"{media_type}/") ) and
+                    ( isinstance( message.media.content, bytes)       ) and
+                    ( bool(message.media.content)                     )
+                )
+                for message in context
             )
+            if not has_content :
+                raise ValueError(
+                    f"In {here()}: Requested {media_type} loading but "
+                    f"no {media_type} content was provided."
+                )
         
         return
     
@@ -274,7 +288,20 @@ class AgentBase (ABC) :
         
         if isinstance( data, BaseModel) :
             data = data.model_dump( mode = "json")
+        
         elif isinstance( data, dict) :
+            
+            data = deepcopy(data)
+            if "input_audio" in data :
+                data["input_audio"]["data"] = "<REDACTED>"
+            
+            for message in data.get( "messages", []) :
+                content = message.get("content")
+                if isinstance( content, list) :
+                    for part in content :
+                        if part.get("type") == "input_audio" :
+                            part["input_audio"]["data"] = "<REDACTED>"
+            
             output_st = data.get("response_format")
             if (
                 ( isinstance( output_st, type)          ) and
@@ -292,14 +319,16 @@ class AgentBase (ABC) :
     
     def build_messages(
         self,
-        context   : list[Message],
-        load_imgs : bool,
+        context    : list[Message],
+        load_imgs  : bool,
+        load_audio : bool = False,
     ) -> list[dict] :
         """
         Serialize message context into OpenRouter chat messages \\
         Args:
             context    : Message history to serialize
             load_imgs  : Whether to include user-provided images
+            load_audio : Whether to include user-provided audio
         Returns:
             List of chat completion messages
         """
@@ -345,7 +374,7 @@ class AgentBase (ABC) :
                         }
                     )
                 
-                # PROCESS IMAGES
+                # PROCESS IMAGES AND AUDIO
                 if isinstance( message, HumanContentMsg) and message.media :
                     media = message.media
                     if (
@@ -363,6 +392,18 @@ class AgentBase (ABC) :
                                 },
                             }
                         )
+                    elif (
+                        ( load_audio                        ) and
+                        ( media.mime.startswith("audio/")   ) and
+                        ( isinstance( media.content, bytes) ) and
+                        ( bool(media.content)               )
+                    ) :
+                        msg["content"].append(
+                            {
+                                "type"        : "input_audio",
+                                "input_audio" : self.build_audio_input(media),
+                            }
+                        )
                     else :
                         msg["content"].append(
                             {
@@ -378,7 +419,7 @@ class AgentBase (ABC) :
                 ) :
                     msg["content"] = msg["content"][0]["text"]
                 
-                # INSERT MESSAGE WITH TEXT AND/OR IMAGE
+                # INSERT MESSAGE WITH TEXT AND/OR MEDIA
                 messages.append(msg)
                 
                 # PROCESS ASSISTANT MESSAGE TOOL CALLS
@@ -432,6 +473,7 @@ class AgentBase (ABC) :
         context : list[Message],
         *,
         load_imgs  : bool = False,
+        load_audio : bool = False,
         output_st  : str | type[BaseModel] | None = None,
         max_tokens : int | None = None,
     ) -> tuple[ dict, bool] :
@@ -440,6 +482,7 @@ class AgentBase (ABC) :
         Args:
             context    : Message history to serialize
             load_imgs  : Whether to include user-provided images
+            load_audio : Whether to include user-provided audio
             output_st  : Structured output schema (json or BaseModel subclass)
             max_tokens : Optional completion cap passed to the API
         Returns:
@@ -448,7 +491,11 @@ class AgentBase (ABC) :
         resp_req_parms = {
             "model"    : self.model,
             "tools"    : self.tools,
-            "messages" : self.build_messages( context, load_imgs),
+            "messages" : self.build_messages(
+                context    = context,
+                load_imgs  = load_imgs,
+                load_audio = load_audio,
+            ),
         }
         
         if max_tokens and isinstance( max_tokens, int) and max_tokens > 0 :
@@ -536,6 +583,21 @@ class AgentBase (ABC) :
                 )
             }"
         )
+    
+    def build_audio_input( self, media : MediaObject) -> dict :
+        """
+        Encode populated audio bytes for either OpenRouter audio endpoint.
+        """
+        audio_format = {
+            "mpeg"  : "mp3",
+            "mp4"   : "m4a",
+            "x-wav" : "wav",
+        }.get( media.extension, media.extension)
+        
+        return {
+            "data"   : b64encode(media.content).decode("utf-8"),
+            "format" : audio_format,
+        }
     
     def collect_response(
         self,
@@ -649,6 +711,7 @@ class Agent (AgentBase) :
         *,
         origin     : str | None = None,
         load_imgs  : bool = False,
+        load_audio : bool = False,
         output_st  : str | type[BaseModel] | None = None,
         max_tokens : int | None = None,
         debug      : bool = False,
@@ -657,12 +720,17 @@ class Agent (AgentBase) :
         Request a response from OpenRouter and post-process outputs
         """
         
-        self.validate_get_response_args( context, load_imgs)
+        self.validate_get_response_args(
+            context    = context,
+            load_imgs  = load_imgs,
+            load_audio = load_audio,
+        )
         self.merge_prompts()
         
         resp_req_parms, parse_mode = self.build_request_params(
             context    = context,
             load_imgs  = load_imgs,
+            load_audio = load_audio,
             output_st  = output_st,
             max_tokens = max_tokens,
         )
@@ -721,6 +789,7 @@ class AsyncAgent (AgentBase) :
         *,
         origin     : str | None = None,
         load_imgs  : bool = False,
+        load_audio : bool = False,
         output_st  : str | type[BaseModel] | None = None,
         max_tokens : int | None = None,
         debug      : bool = False,
@@ -729,12 +798,17 @@ class AsyncAgent (AgentBase) :
         Request a response from OpenRouter and post-process outputs asynchronously
         """
         
-        self.validate_get_response_args( context, load_imgs)
+        self.validate_get_response_args(
+            context    = context,
+            load_imgs  = load_imgs,
+            load_audio = load_audio,
+        )
         self.merge_prompts()
         
         resp_req_parms, parse_mode = self.build_request_params(
             context    = context,
             load_imgs  = load_imgs,
+            load_audio = load_audio,
             output_st  = output_st,
             max_tokens = max_tokens,
         )
@@ -780,3 +854,277 @@ class AsyncAgent (AgentBase) :
         )
         
         return self.validate_and_post_process_response(response_)
+
+
+class TranscriptionAgentBase (AgentBase) :
+    """
+    Shared validation and accounting for OpenRouter speech-to-text agents.
+    """
+    _stt_models = TTLCache( maxsize = 4, ttl = 3600)
+    
+    def _prepare_transcription(
+        self,
+        messages : HumanContentMsg | list[HumanContentMsg],
+    ) -> list[HumanContentMsg] :
+        
+        if self.model_fallbacks :
+            raise ValueError(
+                f"In {here()}: Transcription does not support fallback models."
+            )
+        
+        if isinstance( messages, HumanContentMsg) :
+            messages = [ messages ]
+        if not messages :
+            raise ValueError(f"In {here()}: No voice notes were provided.")
+        
+        for message in messages :
+            if not (
+                ( isinstance( message, HumanContentMsg)     ) and
+                ( message.media                             ) and
+                ( message.media.mime.startswith("audio/")   ) and
+                ( isinstance( message.media.content, bytes) ) and
+                ( bool(message.media.content)               )
+            ) :
+                raise ValueError(
+                    f"In {here()}: Each voice note must contain audio bytes."
+                )
+        
+        return messages
+    
+    def _read_stt_response(
+        self,
+        response : Response,
+        *,
+        catalog  : bool = False,
+    ) -> dict :
+        """
+        Validate endpoint responses without including provider payloads in errors.
+        """
+        
+        operation = "STT catalog" if catalog else "transcription"
+        error = (
+            f"In {here()}: Invalid {operation} response (HTTP {response.status_code})."
+        )
+        try :
+            payload = response.json()
+        except ValueError :
+            raise RuntimeError(error) from None
+        
+        if (
+            ( not response.is_success          ) or
+            ( not isinstance( payload, dict)   ) or
+            ( payload.get("error") is not None )
+        ) :
+            raise RuntimeError(error)
+        
+        if catalog :
+            models = payload.get("data")
+            
+            if not (
+                ( isinstance( models, list) ) and
+                ( all(
+                    ( isinstance( model, dict)          ) and
+                    ( isinstance( model.get("id"), str) )
+                    for model in models
+                ) )
+            ) :
+                raise RuntimeError(error)
+            
+            self._stt_models[self.BASE_URL] = { model["id"] for model in models }
+        
+        else :
+            if not isinstance( payload.get("text"), str) :
+                raise RuntimeError(error)
+            
+            usage = payload.get("usage")
+            if usage is not None :
+                if not isinstance( usage, dict) :
+                    raise RuntimeError(error)
+                for key in (
+                    "input_tokens", "output_tokens", "total_tokens", "seconds", "cost",
+                ) :
+                    value = usage.get(key)
+                    if (
+                        ( value is not None ) and
+                        (
+                            ( not isinstance( value, ( int, float)) ) or
+                            ( value < 0                             )
+                        )
+                    ) :
+                        raise RuntimeError(error)
+        
+        return payload
+    
+    def _collect_transcription(
+        self,
+        responses : list[dict],
+        messages  : list[HumanContentMsg],
+        origin    : str,
+    ) -> AssistantMsg :
+        
+        text = "\n\n".join(
+            response["text"].strip()
+            for response in responses if response["text"].strip()
+        )
+        for post_processor in self.post_processors :
+            if text :
+                text = post_processor(text)
+        
+        # Preserve original STT accounting; duration-priced models report no token counts.
+        usages = [ response.get("usage") or {} for response in responses ]
+        usage_ = None
+        if any(usages) :
+            prompt_tokens     = sum( item.get("input_tokens")  or 0 for item in usages )
+            completion_tokens = sum( item.get("output_tokens") or 0 for item in usages )
+            totals = {
+                key : (
+                    sum( item[key] for item in usages )
+                    if all( item.get(key) is not None for item in usages ) else
+                    None
+                )
+                for key in ( "cost", "seconds" )
+            }
+            usage_ = OpenRouterCompletionUsage(
+                prompt_tokens     = prompt_tokens,
+                completion_tokens = completion_tokens,
+                total_tokens      = sum(
+                    item.get("total_tokens")
+                    if item.get("total_tokens") is not None else
+                    (
+                        ( item.get("input_tokens")  or 0 ) +
+                        ( item.get("output_tokens") or 0 )
+                    )
+                    for item in usages
+                ),
+                transcription_usage = usages,
+                **(totals),
+            )
+        
+        return AssistantMsg(
+            text    = text or None,
+            origin  = origin,
+            agent   = self.name,
+            api     = self.api,
+            model   = self.model,
+            context = [ message.id for message in messages if message.id is not None ],
+            usage   = usage_,
+        )
+
+
+class TranscriptionAgent (TranscriptionAgentBase) :
+    """
+    Transcribe voice notes through OpenRouter's dedicated speech-to-text endpoint.
+    """
+    
+    def transcribe(
+        self,
+        messages : HumanContentMsg | list[HumanContentMsg],
+        *,
+        origin : str | None = None,
+        debug  : bool = False,
+    ) -> AssistantMsg :
+        """
+        Transcribe one voice note or a list in order, joining text with paragraph breaks.
+        
+        Empty speech still returns an AssistantMsg with usage and no text.
+        All inputs and the public STT model are checked before uploading audio.
+        An error stops the chain; earlier requests may already have been billed.
+        """
+        
+        messages  = self._prepare_transcription(messages)
+        responses = []
+        with Client(
+            base_url = self.BASE_URL + "/",
+            headers  = { "Authorization" : f"Bearer {self.api_key}" },
+            timeout  = 60.0,
+        ) as client :
+            if self.BASE_URL not in self._stt_models :
+                self._read_stt_response(
+                    response = client.get("audio/transcriptions/models"),
+                    catalog  = True,
+                )
+            if self.model not in self._stt_models[self.BASE_URL] :
+                raise ValueError(
+                    f"In {here()}: Model '{self.model}' "
+                    "not found in the public STT catalog."
+                )
+            
+            for message in messages :
+                body = {
+                    "model"       : self.model,
+                    "input_audio" : self.build_audio_input(message.media),
+                }
+                if debug :
+                    self.debug_print( "input", body, "audio/transcriptions")
+                
+                payload = self._read_stt_response(
+                    client.post( "audio/transcriptions", json = body)
+                )
+                responses.append(payload)
+                if debug :
+                    self.debug_print( "output", payload)
+        
+        return self._collect_transcription(
+            responses = responses,
+            messages  = messages,
+            origin    = origin or here(),
+        )
+
+
+class AsyncTranscriptionAgent (TranscriptionAgentBase) :
+    """
+    Async counterpart of TranscriptionAgent, sharing validation and response handling.
+    """
+    
+    async def transcribe(
+        self,
+        messages : HumanContentMsg | list[HumanContentMsg],
+        *,
+        origin : str | None = None,
+        debug  : bool = False,
+    ) -> AssistantMsg :
+        """
+        Transcribe voice notes sequentially without blocking the event loop.
+        
+        Returns an AssistantMsg even for empty speech, preserving billed usage.
+        An error stops the chain; earlier requests may already have been billed.
+        """
+        
+        messages  = self._prepare_transcription(messages)
+        responses = []
+        async with AsyncClient(
+            base_url = self.BASE_URL + "/",
+            headers  = { "Authorization" : f"Bearer {self.api_key}" },
+            timeout  = 60.0,
+        ) as client :
+            if self.BASE_URL not in self._stt_models :
+                self._read_stt_response(
+                    response = await client.get("audio/transcriptions/models"),
+                    catalog  = True,
+                )
+            if self.model not in self._stt_models[self.BASE_URL] :
+                raise ValueError(
+                    f"In {here()}: Model '{self.model}' "
+                    "not found in the public STT catalog."
+                )
+            
+            for message in messages :
+                body = {
+                    "model"       : self.model,
+                    "input_audio" : self.build_audio_input(message.media),
+                }
+                if debug :
+                    self.debug_print( "input", body, "audio/transcriptions")
+                
+                payload = self._read_stt_response(
+                    await client.post( "audio/transcriptions", json = body)
+                )
+                responses.append(payload)
+                if debug :
+                    self.debug_print( "output", payload)
+        
+        return self._collect_transcription(
+            responses = responses,
+            messages  = messages,
+            origin    = origin or here(),
+        )

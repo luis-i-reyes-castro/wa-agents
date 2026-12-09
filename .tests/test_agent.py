@@ -29,9 +29,12 @@ def invoke_completion( request, monkeypatch) :
     
     monkeypatch.setenv( "OPENROUTER_API_KEY", "test-secret-api-key")
     
-    def invoke( body, *, output_st = None, tools = None, status = 200) :
+    def invoke(
+        body, *, output_st = None, tools = None, status = 200, **response_kwargs,
+    ) :
         
         calls = []
+        invoke.calls = calls
         
         def respond(http_request) :
             
@@ -46,7 +49,12 @@ def invoke_completion( request, monkeypatch) :
         agent_type = AsyncAgent if request.param else Agent
         agent = agent_type( "test", "openai/gpt-5-mini")
         agent.tools = tools or []
-        kwargs = { "context" : [], "output_st" : output_st, "debug" : True }
+        kwargs = {
+            "context"   : [],
+            "output_st" : output_st,
+            "debug"     : True,
+            **(response_kwargs),
+        }
         
         async def run_async() :
             
@@ -314,3 +322,117 @@ def test_collect_response_keeps_usage_and_one_tool_call() -> None :
     assert msg.usage.prompt_tokens == 10
     dumped = msg.model_dump( mode = "json")["usage"]
     assert dumped["cost_details"]["upstream_inference_cost"] == 0.0001
+
+
+@pytest.mark.parametrize( "load_audio", [ None, False, True ])
+@pytest.mark.parametrize( "output_st", [ None, CompletionOutput ])
+def test_audio_loading_is_opt_in( invoke_completion, capsys, load_audio, output_st) :
+    
+    audio = b"voice-bytes"
+    message = HumanUserContentMsg(
+        text  = "Transcribe this.",
+        media = MediaObject( mime = "audio/ogg", content = audio),
+    )
+    kwargs = {} if load_audio is None else { "load_audio" : load_audio }
+    result = invoke_completion(
+        {
+            "id"      : "gen-test",
+            "object"  : "chat.completion",
+            "created" : 0,
+            "model"   : "test/audio-model",
+            "choices" : [{
+                "index"         : 0,
+                "finish_reason" : "stop",
+                "message"       : {
+                    "role"    : "assistant",
+                    "content" : '{"answer":"Buenos dias"}',
+                },
+            }],
+        },
+        context   = [ message ],
+        output_st = output_st,
+        **(kwargs),
+    )
+    http_request = invoke_completion.calls[0]
+    content = json.loads(http_request.content)["messages"][0]["content"]
+    audio_b64 = b64encode(audio).decode("utf-8")
+    
+    assert http_request.url.path.endswith("/chat/completions")
+    assert result.text == '{"answer":"Buenos dias"}'
+    assert content[0] == { "type" : "text", "text" : "Transcribe this." }
+    if load_audio :
+        assert content[1] == {
+            "type"        : "input_audio",
+            "input_audio" : { "data" : audio_b64, "format" : "ogg" },
+        }
+    else :
+        assert content[1] == {
+            "type" : "text",
+            "text" : "[SYSTEM] Message includes media (audio/ogg)",
+        }
+        assert audio_b64 not in http_request.content.decode()
+    assert audio_b64 not in capsys.readouterr().out
+    assert message.text == "Transcribe this."
+    assert message.media.content == audio
+
+
+@pytest.mark.parametrize( "mime, audio_format", [
+    ( "audio/ogg", "ogg" ),
+    ( "audio/mpeg", "mp3" ),
+    ( "audio/mp4", "m4a" ),
+    ( "audio/x-wav", "wav" ),
+    ( "audio/flac", "flac" ),
+])
+def test_audio_format( mime, audio_format) :
+    
+    context = [ HumanUserContentMsg( media = MediaObject( mime = mime, content = b"audio")) ]
+    messages = build_agent().build_messages(
+        context    = context,
+        load_imgs  = False,
+        load_audio = True,
+    )
+    
+    assert messages[0]["content"][0]["input_audio"]["format"] == audio_format
+
+
+@pytest.mark.parametrize( "load_imgs", [ False, True ])
+@pytest.mark.parametrize( "load_audio", [ False, True ])
+def test_image_and_audio_flags_are_independent( load_imgs, load_audio) :
+    
+    context = [
+        HumanUserContentMsg( media = MediaObject( mime = "image/png", content = b"image")),
+        HumanUserContentMsg( media = MediaObject( mime = "audio/ogg", content = b"audio")),
+        HumanUserContentMsg( media = MediaObject( mime = "audio/ogg", name = "unloaded.ogg")),
+    ]
+    agent = build_agent()
+    agent.validate_get_response_args(
+        context    = context,
+        load_imgs  = load_imgs,
+        load_audio = load_audio,
+    )
+    messages = agent.build_messages(
+        context    = context,
+        load_imgs  = load_imgs,
+        load_audio = load_audio,
+    )
+    
+    if load_imgs :
+        assert messages[0]["content"][0]["type"] == "image_url"
+    else :
+        assert messages[0]["content"] == "[SYSTEM] Message includes media (image/png)"
+    if load_audio :
+        assert messages[1]["content"][0]["type"] == "input_audio"
+    else :
+        assert messages[1]["content"] == "[SYSTEM] Message includes media (audio/ogg)"
+    assert messages[2]["content"] == "[SYSTEM] Message includes media (audio/ogg)"
+
+
+@pytest.mark.parametrize( "content", [ None, b"" ])
+def test_audio_loading_requires_bytes( invoke_completion, content) :
+    
+    message = HumanUserContentMsg(
+        media = MediaObject( mime = "audio/ogg", name = "note.ogg", content = content),
+    )
+    with pytest.raises( ValueError, match = "no audio content was provided") :
+        invoke_completion( {}, context = [ message ], load_audio = True)
+    assert invoke_completion.calls == []
