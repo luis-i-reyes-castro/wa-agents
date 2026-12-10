@@ -613,16 +613,22 @@ def provision_flow_waba(
         if not manual_db_fallback :
             raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
         
+        placeholder = "PASTE_WORKER_ENCRYPTION_KEY_HERE"
+        secret_key  = (
+            f"NULLIF(NULLIF($worker_key${placeholder}$worker_key$, "
+            f"{sql.Literal(placeholder).as_string()}), '')"
+        )
         statement = SQL_UPSERT_FLOW_WABA % {
             "waba_id"                : sql.Literal(waba_id).as_string(),
             "public_key"             : sql.Literal(public_key).as_string(),
             "public_key_fingerprint" : sql.Literal(fingerprint).as_string(),
             "private_key"            : sql.Literal(private_key).as_string(),
-            "secret_key"             : "NULLIF($worker_key$$worker_key$, '')",
+            "secret_key"             : secret_key,
         }
         print(
             "Run the SQL below in the worker's database with a role that can write the key. "
-            "Insert the worker's ENCRYPTION_KEY between the two $worker_key$ delimiters. "
+            f"Replace {placeholder} between the $worker_key$ delimiters "
+            "with the worker's ENCRYPTION_KEY. "
             "The SQL contains the private key and should be kept confidential.",
             statement,
             sep  = "\n\n",

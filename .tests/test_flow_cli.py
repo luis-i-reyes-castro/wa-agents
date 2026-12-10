@@ -276,6 +276,7 @@ def test_key_write_retries_with_the_same_key_pair(
         assert private_key not in output
     else :
         assert "INSERT INTO wa_agents.api_flow_encryption_keys" in output
-        assert f"encrypt_text( '{private_key}', NULLIF($worker_key$$worker_key$, ''))" in output
+        assert f"encrypt_text( '{private_key}', NULLIF(NULLIF(" in output
+        assert "$worker_key$PASTE_WORKER_ENCRYPTION_KEY_HERE$worker_key$" in output
         assert f"'{public_key}'" in output
         assert "ON CONFLICT (business)" in output
