@@ -59,20 +59,30 @@ Use this order for a new endpoint-backed Flow:
    Provisioning generates a key pair, stores the private key encrypted in
    `api_flow_encryption_keys`, uploads the public key to Meta, and verifies its
    signature status.
-3. Create the Flow in Flow Builder and load the Flow JSON.
-4. Configure the endpoint URI as:
-
-   ```text
-   https://<WHATSAPP_HOST>/<WEBHOOK_PATH>/flows/<WABA_ID>
-   ```
-
-5. Run Flow Builder's endpoint health check.
-6. Publish the Flow and record the Meta Flow ID.
-7. Register the published Flow in `api_flows`, including its stable
+3. Create a new draft from the Flow JSON and publish it through the CLI:
+    ```bash
+    python3 -m wa_agents.flows \
+      --waba-id <WABA_ID> \
+      --flow-json path/to/flow.json \
+      --flow-name customer_support_v2 \
+      --flow-category CUSTOMER_SUPPORT \
+      --endpoint-base-uri https://<WHATSAPP_HOST>/flows
+    ```
+    Supply the base URL without the WABA ID; the command appends the value of `--waba-id` and prints the complete URI before creating the draft.
+    Use the deployed route's prefix if it differs from `/flows`; the resulting URL must match `flow_endpoint_path` (default `/flows/{waba_id}`).
+    The WABA suffix is an application routing convention, not a Meta requirement.
+    The name defaults to the filename stem and the category defaults to `OTHER`.
+    This command uses `WA_TOKEN`; omitting `--phone-number-id` preserves the provisioned key pair.
+    It creates a draft containing the JSON, checks Meta's validation errors, then requests publication.
+    If publication fails, use the draft ID printed on stderr to inspect the Flow and run Flow Builder's endpoint health check.
+    Each invocation attempts to create a new Flow, so use Flow Builder to repair or publish an existing draft.
+    Alternatively, create, configure, test, and publish the Flow manually in Flow Builder.
+4. Record the published Meta Flow ID returned in the command's JSON output.
+5. Register the published Flow in `api_flows`, including its stable
    application `flow_key`, `handler_key`, versions, endpoint URI, and
    `PUBLISHED` status.
-8. Confirm that the business or contact route selects the registered handler.
-9. Send a normal message to exercise Flow launch through the case handler.
+6. Confirm that the business or contact route selects the registered handler.
+7. Send a normal message to exercise Flow launch through the case handler.
 
 Provisioning and Flow registration are separate operations. A successful
 health check proves that Meta and the endpoint share a working key pair; it does

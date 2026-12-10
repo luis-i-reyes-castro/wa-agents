@@ -953,7 +953,31 @@ python -m wa_agents.flows \
 
 This command uses `ENCRYPTION_KEY`, `WA_TOKEN`, and the configured Supabase connection URL.
 Subscribe the Meta app to both the `messages` and `flows` webhook fields.
-Flow JSON publication remains a manual Meta Flow Builder step; after publication, register its ID and handler with `AsyncSupabaseStorage.upsert_flow()` (or the synchronous equivalent).
+
+Create a new draft from a Flow JSON file and publish it with:
+```bash
+python -m wa_agents.flows \
+  --waba-id 123456789 \
+  --flow-json path/to/flow.json \
+  --flow-name customer_support_v2 \
+  --flow-category CUSTOMER_SUPPORT \
+  --endpoint-base-uri https://whatsapp.example.com/flows
+```
+
+`--flow-name` defaults to the filename without its extension, and `--flow-category` defaults to `OTHER`; repeat the category option to supply multiple categories.
+`--endpoint-base-uri` is required when the JSON declares `data_api_version`; omit it for a Flow without a data endpoint.
+Supply the base URL without the WABA ID; the command removes trailing slashes and appends `/<WABA_ID>` using `--waba-id`.
+This URL structure matches the worker's `/flows/{waba_id}` route; Meta does not require the WABA ID in the endpoint URL.
+This publication-only command uses `WA_TOKEN` and leaves the existing encryption key unchanged.
+Adding `--phone-number-id` also generates and provisions a new key pair before creating the Flow, using the database and encryption settings above.
+Local file checks run before provisioning; Meta validates the Flow definition before the script attempts publication.
+The command prints the complete endpoint URI on stderr before creating the draft, followed by the draft ID.
+The published ID, status, and complete endpoint URI (when supplied) are returned as JSON on stdout.
+If validation or publication fails after creation, inspect the reported draft in Flow Builder; each new invocation attempts to create a new Flow.
+For endpoint-backed Flows, deploy and provision the endpoint first and use a token for the connected Meta app.
+Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) enforces the remaining publication checks.
+After publication, register its ID and handler with `AsyncSupabaseStorage.upsert_flow()` (or the synchronous equivalent).
+Publication does not create or update the application's `api_flows` registration.
 
 Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
 Decrypted endpoint payloads, application state, and responses are encrypted at rest.

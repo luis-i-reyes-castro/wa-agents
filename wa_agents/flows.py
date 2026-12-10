@@ -1,5 +1,5 @@
 """
-WhatsApp Flows endpoint service, encryption, and key provisioning helpers.
+WhatsApp Flows endpoint service, encryption, key provisioning, and publication.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import hmac
 import inspect
 import json
 import logging
+import sys
 import time
 
 from dotenv import (
@@ -21,6 +22,7 @@ from datetime import (
     UTC,
     datetime,
 )
+from pathlib import Path
 from typing import (
     Any,
     Literal,
@@ -59,6 +61,7 @@ from sofia_utils.printing import get_qualname as here
 
 from .io_functions import (
     META_GRAPH_API_URL,
+    parse_graph_response,
     write_headers,
 )
 from .io_models import (
@@ -604,20 +607,117 @@ def provision_flow_waba(
 
 def main() -> None :
     """
-    Provision a WABA Flow key pair from command-line arguments
+    Provision a WABA key pair and/or create and publish a Flow from a JSON file
     """
+    
     parser = argparse.ArgumentParser(
-        description = "Provision a per-WABA WhatsApp Flows endpoint key",
+        description = "Provision a WhatsApp Flows key and/or publish a new Flow",
     )
     parser.add_argument( "--waba-id", required = True)
     parser.add_argument(
         "--phone-number-id",
         action   = "append",
         dest     = "phone_number_ids",
-        required = True,
+        help     = "Provision a new key pair for these numbers; repeat for each number",
     )
-    args   = parser.parse_args()
-    result = provision_flow_waba( args.waba_id, args.phone_number_ids)
+    parser.add_argument(
+        "--flow-json",
+        type = Path,
+        help = "Flow JSON file to create as a new draft and then publish",
+    )
+    parser.add_argument( "--flow-name", help = "Defaults to the JSON filename stem")
+    parser.add_argument(
+        "--flow-category",
+        action = "append",
+        help   = "Meta Flow category; repeat for multiple categories (default: OTHER)",
+    )
+    parser.add_argument(
+        "--endpoint-base-uri",
+        help = "Public endpoint base URL without the WABA ID, e.g. https://host/flows",
+    )
+    args = parser.parse_args()
+    
+    if not (
+        ( args.phone_number_ids ) or
+        ( args.flow_json        )
+    ) :
+        parser.error(f"In {here()}: Provide --phone-number-id and/or --flow-json")
+    if (
+        ( not args.flow_json ) and
+        (
+            ( args.flow_name         ) or
+            ( args.flow_category     ) or
+            ( args.endpoint_base_uri )
+        )
+    ) :
+        parser.error(f"In {here()}: Flow metadata options require --flow-json")
+    
+    if args.flow_json :
+        try :
+            flow_json  = args.flow_json.read_text(encoding = "utf-8")
+            definition = json.loads(flow_json)
+        except ( OSError, ValueError) as ex :
+            parser.error(f"In {here()}: Cannot read Flow JSON: {ex}")
+        
+        if not isinstance( definition, dict) :
+            parser.error(f"In {here()}: Flow JSON must contain an object")
+        if (
+            ( definition.get("data_api_version") ) and
+            ( not args.endpoint_base_uri         )
+        ) :
+            parser.error(f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri")
+    
+    result = { "waba_id" : args.waba_id }
+    if args.phone_number_ids :
+        result = provision_flow_waba( args.waba_id, args.phone_number_ids)
+    
+    if args.flow_json :
+        headers = write_headers()
+        payload = {
+            "name"       : args.flow_name or args.flow_json.stem,
+            "categories" : args.flow_category or [ "OTHER" ],
+            "flow_json"  : flow_json,
+            "publish"    : False,
+        }
+        if args.endpoint_base_uri :
+            endpoint_uri = f"{args.endpoint_base_uri.rstrip('/')}/{args.waba_id}"
+            payload["endpoint_uri"] = endpoint_uri
+            result["endpoint_uri"]  = endpoint_uri
+            print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
+        
+        response = httpx.post(
+            url     = f"{META_GRAPH_API_URL}/{args.waba_id}/flows",
+            headers = headers,
+            json    = payload,
+            timeout = 30,
+        )
+        created = parse_graph_response(response)
+        flow_id = created.get("id")
+        if not flow_id :
+            raise RuntimeError(f"In {here()}: Meta did not return a new Flow ID")
+        
+        print( f"Created draft Flow {flow_id}", file = sys.stderr)
+        
+        if (
+            ( created.get("success") is False ) or
+            ( created.get("validation_errors") )
+        ) :
+            raise RuntimeError(
+                f"In {here()}: Flow {flow_id} was not published: "
+                f"{json.dumps(created)}"
+            )
+        
+        response = httpx.post(
+            url     = f"{META_GRAPH_API_URL}/{flow_id}/publish",
+            headers = headers,
+            timeout = 30,
+        )
+        published = parse_graph_response(response)
+        if published.get("success") is not True :
+            raise RuntimeError(f"In {here()}: Meta did not confirm publishing {flow_id}")
+        
+        result.update({ "flow_id" : flow_id, "flow_status" : "PUBLISHED" })
+    
     print(json.dumps( result, indent = 2))
 
 
