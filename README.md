@@ -954,10 +954,12 @@ python -m wa_agents.flows \
 This command uses `ENCRYPTION_KEY`, `WA_TOKEN`, and the configured Supabase connection URL.
 Subscribe the Meta app to both the `messages` and `flows` webhook fields.
 
-Create a new draft from a Flow JSON file and publish it with:
+Provision the keys for a new endpoint-backed Flow, create its draft, and publish it in one command:
 ```bash
 python -m wa_agents.flows \
   --waba-id 123456789 \
+  --phone-number-id 111111111 \
+  --phone-number-id 222222222 \
   --flow-json path/to/flow.json \
   --flow-name customer_support_v2 \
   --flow-category CUSTOMER_SUPPORT \
@@ -968,12 +970,23 @@ python -m wa_agents.flows \
 `--endpoint-base-uri` is required when the JSON declares `data_api_version`; omit it for a Flow without a data endpoint.
 Supply the base URL without the WABA ID; the command removes trailing slashes and appends `/<WABA_ID>` using `--waba-id`.
 This URL structure matches the worker's `/flows/{waba_id}` route; Meta does not require the WABA ID in the endpoint URL.
-This publication-only command uses `WA_TOKEN` and leaves the existing encryption key unchanged.
-Adding `--phone-number-id` also generates and provisions a new key pair before creating the Flow, using the database and encryption settings above.
+Each `--phone-number-id` selects a registered number for provisioning.
+Supplying those options generates a new WABA key pair before creating the Flow, using the database and encryption settings above.
+Omit `--phone-number-id` to use already-provisioned encryption keys.
+If the database write fails three times, the CLI prints the key's SQL upsert to stderr.
+In the worker's database, run it with a role that can write the key and supply the worker's `ENCRYPTION_KEY` between the two `$worker_key$` delimiters.
+The SQL contains the private key, so keep it out of shared logs and messages.
+When the statement returns a row and commits, type `saved` in the same terminal to upload the matching public key to Meta and continue.
 Local file checks run before provisioning; Meta validates the Flow definition before the script attempts publication.
 The command prints the complete endpoint URI on stderr before creating the draft, followed by the draft ID.
 The published ID, status, and complete endpoint URI (when supplied) are returned as JSON on stdout.
-If validation or publication fails after creation, inspect the reported draft in Flow Builder; each new invocation attempts to create a new Flow.
+If publication fails, the CLI reports the draft ID and any blockers returned by Meta.
+After clearing the blockers, retry publication of that draft with:
+```bash
+python -m wa_agents.flows --waba-id 123456789 --flow-id 333333333
+```
+
+You can include `--phone-number-id` on the retry if the WABA still needs key provisioning.
 For endpoint-backed Flows, deploy and provision the endpoint first and use a token for the connected Meta app.
 Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) enforces the remaining publication checks.
 After publication, register its ID and handler with `AsyncSupabaseStorage.upsert_flow()` (or the synchronous equivalent).

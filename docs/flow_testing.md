@@ -74,8 +74,9 @@ Use this order for a new endpoint-backed Flow:
     The name defaults to the filename stem and the category defaults to `OTHER`.
     This command uses `WA_TOKEN`; omitting `--phone-number-id` preserves the provisioned key pair.
     It creates a draft containing the JSON, checks Meta's validation errors, then requests publication.
-    If publication fails, use the draft ID printed on stderr to inspect the Flow and run Flow Builder's endpoint health check.
-    Each invocation attempts to create a new Flow, so use Flow Builder to repair or publish an existing draft.
+    If publication fails, the CLI reports Meta's available health blockers and the draft ID.
+    Run Flow Builder's endpoint health check, then retry the same draft with `python -m wa_agents.flows --waba-id <WABA_ID> --flow-id <DRAFT_ID>`.
+    To provision keys in the same invocation as draft creation or a publication retry, repeat `--phone-number-id` for each registered number sharing the WABA key.
     Alternatively, create, configure, test, and publish the Flow manually in Flow Builder.
 4. Record the published Meta Flow ID returned in the command's JSON output.
 5. Register the published Flow in `api_flows`, including its stable
