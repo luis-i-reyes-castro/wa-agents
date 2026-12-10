@@ -49,6 +49,7 @@ from fastapi import status
 from fastapi.responses import PlainTextResponse
 from psycopg import (
     Error as PsycopgError,
+    connect,
     sql,
 )
 from pydantic import (
@@ -80,6 +81,7 @@ from .supabase import (
     SQL_UPSERT_FLOW_WABA,
     AsyncSupabaseStorage,
     SyncSupabaseStorage,
+    get_database_url,
     get_encryption_key,
 )
 
@@ -564,95 +566,102 @@ def upload_flow_public_key( phone_number_id : str, public_key : str) -> None :
     parse_graph_response(response)
 
 
+def _persist_flow_waba_key(
+    waba_id           : str,
+    *,
+    database_url      : str | None,
+    manual_db_fallback: bool,
+) -> tuple[str, str] :
+    """
+    Persist a new WABA key pair or print the manual upsert and exit the CLI
+    """
+    private_key, public_key, fingerprint = generate_flow_key_pair()
+    try :
+        if manual_db_fallback :
+            with connect(database_url or get_database_url()) as connection :
+                record = connection.execute(
+                    SQL_UPSERT_FLOW_WABA,
+                    {
+                        "waba_id"                : waba_id,
+                        "public_key"             : public_key,
+                        "public_key_fingerprint" : fingerprint,
+                        "private_key"            : private_key,
+                        "secret_key"             : get_encryption_key(),
+                    },
+                ).fetchone()
+        else :
+            storage = SyncSupabaseStorage(database_url)
+            record = storage.upsert_flow_waba( waba_id, public_key, fingerprint, private_key)
+    except ( PsycopgError, RuntimeError) as ex :
+        if not manual_db_fallback :
+            raise
+        detail = type(ex).__name__
+    else :
+        if record :
+            return public_key, fingerprint
+        if not manual_db_fallback :
+            raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
+        detail = "no row returned for the WABA"
+    
+    from pgpy import PGPMessage
+    from pgpy.constants import (
+        CompressionAlgorithm,
+        SymmetricKeyAlgorithm,
+    )
+    
+    message = PGPMessage.new( private_key, compression = CompressionAlgorithm.Uncompressed)
+    encrypted = message.encrypt( get_encryption_key(), cipher = SymmetricKeyAlgorithm.AES256)
+    ciphertext = bytes(encrypted).hex()
+    statement = SQL_UPSERT_FLOW_WABA.replace(
+        "wa_agents.encrypt_text( %(private_key)s, %(secret_key)s)",
+        "%(private_key_encrypted)s",
+    ) % {
+        "waba_id"                : sql.Literal(waba_id).as_string(),
+        "public_key"             : sql.Literal(public_key).as_string(),
+        "public_key_fingerprint" : sql.Literal(fingerprint).as_string(),
+        "private_key_encrypted"  : f"decode('{ciphertext}', 'hex')",
+    }
+    print(
+        f"Flow key database write failed ({detail}). "
+        "Run the SQL below as printed in the worker's database.",
+        statement,
+        "After the statement returns a row and commits, save the public_key column "
+        "as flow-public-key.pem. Run your original command again with "
+        "--stored-public-key flow-public-key.pem to upload that key and continue.",
+        sep  = "\n\n",
+        file = sys.stderr,
+    )
+    raise SystemExit(1)
+
+
 def provision_flow_waba(
     waba_id           : str,
     phone_number_ids  : list[str],
     *,
     database_url      : str | None = None,
     manual_db_fallback: bool = False,
+    stored_public_key : str | None = None,
 ) -> dict[str, Any] :
     """
-    Generate, persist, upload, and verify one WABA's Flow key pair \\
+    Upload and verify a new or manually persisted WABA Flow key pair \\
     Args:
         waba_id            : Meta WhatsApp Business Account ID
         phone_number_ids   : Phone-number IDs that belong to the WABA
         database_url       : Optional PostgreSQL connection URL override
-        manual_db_fallback : Print SQL and ask for confirmation when provisioning from a CLI
+        manual_db_fallback : Print the manual upsert and exit after a failed write
+        stored_public_key  : Canonical PEM from a committed WABA key row
     Returns:
         Provisioned WABA, phone-number IDs, key fingerprint, and timestamp
     """
-    private_key, public_key, fingerprint = generate_flow_key_pair()
-    for attempt in range( 1, 4) :
-        try :
-            storage = SyncSupabaseStorage(database_url)
-            record = storage.upsert_flow_waba(
-                waba_id,
-                public_key,
-                fingerprint,
-                private_key,
-            )
-        except ( PsycopgError, RuntimeError) as ex :
-            if (
-                ( attempt == 3           ) and
-                ( not manual_db_fallback )
-            ) :
-                raise
-            detail = type(ex).__name__
-        else :
-            if record :
-                break
-            detail = "no row returned for the WABA"
-        
-        if manual_db_fallback :
-            print(
-                f"Flow key database write {attempt}/3 failed ({detail}).",
-                file = sys.stderr,
-            )
-        if attempt < 3 :
-            time.sleep(attempt)
+    if stored_public_key is None :
+        public_key, fingerprint = _persist_flow_waba_key(
+            waba_id,
+            database_url       = database_url,
+            manual_db_fallback = manual_db_fallback,
+        )
     else :
-        if not manual_db_fallback :
-            raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
-        
-        from pgpy import PGPMessage
-        from pgpy.constants import (
-            CompressionAlgorithm,
-            SymmetricKeyAlgorithm,
-        )
-        
-        message = PGPMessage.new(
-            private_key,
-            compression = CompressionAlgorithm.Uncompressed,
-        )
-        encrypted = message.encrypt( get_encryption_key(), cipher = SymmetricKeyAlgorithm.AES256)
-        ciphertext = bytes(encrypted).hex()
-        statement = SQL_UPSERT_FLOW_WABA.replace(
-            "wa_agents.encrypt_text( %(private_key)s, %(secret_key)s)",
-            "%(private_key_encrypted)s",
-        ) % {
-            "waba_id"                : sql.Literal(waba_id).as_string(),
-            "public_key"             : sql.Literal(public_key).as_string(),
-            "public_key_fingerprint" : sql.Literal(fingerprint).as_string(),
-            "private_key_encrypted"  : f"decode('{ciphertext}', 'hex')",
-        }
-        print(
-            "Run the SQL below in the worker's database with a role that can write the key. "
-            "The private key is already encrypted with the local ENCRYPTION_KEY. "
-            "Run the statement as printed.",
-            statement,
-            sep  = "\n\n",
-            file = sys.stderr,
-        )
-        if not sys.stdin.isatty() :
-            raise RuntimeError(f"In {here()}: Manual provisioning requires a terminal")
-        print(
-            "After the statement returns a row and is committed, "
-            "type 'saved' to upload this key to Meta and continue.",
-            file  = sys.stderr,
-            flush = True,
-        )
-        if sys.stdin.readline().strip() != "saved" :
-            raise RuntimeError(f"In {here()}: Manual Flow key write was not confirmed")
+        public_key = stored_public_key
+        fingerprint = hashlib.sha256(public_key.encode("ascii")).hexdigest()
     
     for phone_number_id in phone_number_ids :
         try :
@@ -698,6 +707,11 @@ def main() -> None :
         dest     = "phone_number_ids",
         help     = "Provision a new key pair for these numbers; repeat for each number",
     )
+    parser.add_argument(
+        "--stored-public-key",
+        type = Path,
+        help = "PEM from the committed WABA key row to upload after manual provisioning",
+    )
     flow_source = parser.add_mutually_exclusive_group()
     flow_source.add_argument(
         "--flow-json",
@@ -719,6 +733,21 @@ def main() -> None :
         help = "Public endpoint base URL without the WABA ID, e.g. https://host/flows",
     )
     args = parser.parse_args()
+    
+    stored_public_key = None
+    if args.stored_public_key :
+        if not args.phone_number_ids :
+            parser.error(f"In {here()}: --stored-public-key requires --phone-number-id")
+        try :
+            public_key = serialization.load_pem_public_key(args.stored_public_key.read_bytes())
+        except ( OSError, ValueError) as ex :
+            parser.error(f"In {here()}: Cannot read the stored public key: {ex}")
+        if not isinstance( public_key, rsa.RSAPublicKey) :
+            parser.error(f"In {here()}: The stored public key must be an RSA public key")
+        stored_public_key = public_key.public_bytes(
+            encoding = serialization.Encoding.PEM,
+            format   = serialization.PublicFormat.SubjectPublicKeyInfo,
+        ).decode("ascii")
     
     if not (
         ( args.phone_number_ids ) or
@@ -791,6 +820,7 @@ def main() -> None :
             args.waba_id,
             args.phone_number_ids,
             manual_db_fallback = True,
+            stored_public_key  = stored_public_key,
         ))
     
     if args.flow_json :

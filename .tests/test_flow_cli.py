@@ -1,13 +1,16 @@
 import json
 import re
 import sys
+from contextlib import nullcontext
 
 import httpx
 import pytest
 
-from io import StringIO
 from pgpy import PGPMessage
-from psycopg.errors import InsufficientPrivilege
+from psycopg.errors import (
+    InsufficientPrivilege,
+    InvalidPassword,
+)
 from unittest.mock import Mock
 
 from wa_agents import flows
@@ -83,7 +86,9 @@ def test_cli_combines_provisioning_and_endpoint_flow(
     ]
     flows.main()
     
-    provision.assert_called_once_with( "123", [ "111", "222" ], manual_db_fallback = True)
+    provision.assert_called_once_with(
+        "123", [ "111", "222" ], manual_db_fallback = True, stored_public_key = None,
+    )
     payload = post.call_args_list[0].kwargs["json"]
     assert payload["name"] == "Support v2"
     assert payload["categories"] == [ "CUSTOMER_SUPPORT", "CONTACT_US" ]
@@ -102,7 +107,9 @@ def test_cli_preserves_key_only_command( cli, capsys) -> None :
     sys.argv[:] = [ "flows", "--waba-id", "123", "--phone-number-id", "111" ]
     flows.main()
     
-    provision.assert_called_once_with( "123", [ "111" ], manual_db_fallback = True)
+    provision.assert_called_once_with(
+        "123", [ "111" ], manual_db_fallback = True, stored_public_key = None,
+    )
     post.assert_not_called()
     assert json.loads(capsys.readouterr().out)["provisioned_at"] == "now"
 
@@ -188,7 +195,9 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
     flows.main()
     
     if status == "DRAFT" :
-        provision.assert_called_once_with( "123", [ "111" ], manual_db_fallback = True)
+        provision.assert_called_once_with(
+            "123", [ "111" ], manual_db_fallback = True, stored_public_key = None,
+        )
         assert post.call_count == 1
         assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
     else :
@@ -219,62 +228,66 @@ def test_cli_rejects_draft_from_another_waba( cli) -> None :
 
 
 @pytest.mark.parametrize(
-    ("write_recovers", "confirmation", "continues"),
-    [ ( True, "", True ), ( False, "saved\n", True ), ( False, "", False ) ],
+    "failure",
+    [ None, "authentication", "permissions", "no-row" ],
 )
-def test_key_write_retries_with_the_same_key_pair(
-    monkeypatch,
-    capsys,
-    write_recovers,
-    confirmation,
-    continues,
-) -> None :
+def test_cli_key_write_attempts_once( monkeypatch, capsys, failure) -> None :
     
     private_key, public_key, fingerprint = "test-private", "test-public", "fingerprint"
     generate = Mock(return_value = ( private_key, public_key, fingerprint))
-    write    = Mock(side_effect = [
-        InsufficientPrivilege("denied"),
-        InsufficientPrivilege("denied"),
-        { "id" : 1 } if write_recovers else InsufficientPrivilege("denied"),
-    ])
-    sleep  = Mock()
+    connection = Mock()
+    connection.execute.return_value.fetchone.return_value = (
+        None if failure == "no-row" else { "id" : 1 }
+    )
+    if failure == "permissions" :
+        connection.execute.side_effect = InsufficientPrivilege("denied")
+    connect = Mock(return_value = nullcontext(connection))
+    if failure == "authentication" :
+        connect.side_effect = InvalidPassword("denied")
     upload = Mock()
     verify = Mock(return_value = httpx.Response(
         200,
         json = { "data" : [ { "business_public_key_signature_status" : "VALID" } ] },
     ))
-    stdin = StringIO(confirmation)
-    monkeypatch.setattr( stdin, "isatty", lambda: True)
-    monkeypatch.setattr( sys, "stdin", stdin)
     monkeypatch.setenv( "WA_TOKEN", "test-token")
     monkeypatch.setenv( "ENCRYPTION_KEY", "worker-secret")
+    monkeypatch.setenv( "SUPABASE_DB_CONNECTION_URL_IPv4", "postgresql://test")
     monkeypatch.setattr( flows, "generate_flow_key_pair", generate)
-    monkeypatch.setattr( flows, "SyncSupabaseStorage", Mock(
-        return_value = Mock(upsert_flow_waba = write),
-    ))
-    monkeypatch.setattr( flows.time, "sleep", sleep)
+    monkeypatch.setattr( flows, "connect", connect)
+    monkeypatch.setattr( flows, "SyncSupabaseStorage", Mock(side_effect = AssertionError))
     monkeypatch.setattr( flows, "upload_flow_public_key", upload)
     monkeypatch.setattr( flows.httpx, "get", verify)
     
-    if continues :
+    if failure is None :
         result = flows.provision_flow_waba( "123", [ "111" ], manual_db_fallback = True)
         assert result["public_key_fingerprint"] == fingerprint
         upload.assert_called_once_with( "111", public_key)
     else :
-        with pytest.raises( RuntimeError, match = "was not confirmed") :
+        with pytest.raises(SystemExit) as exit_info :
             flows.provision_flow_waba( "123", [ "111" ], manual_db_fallback = True)
+        assert exit_info.value.code == 1
         upload.assert_not_called()
         verify.assert_not_called()
     
     generate.assert_called_once()
-    assert [ call.args for call in write.call_args_list ] == [
-        ( "123", public_key, fingerprint, private_key ),
-    ] * 3
-    assert [ call.args for call in sleep.call_args_list ] == [ (1,), (2,) ]
+    connect.assert_called_once_with("postgresql://test")
+    if failure == "authentication" :
+        connection.execute.assert_not_called()
+    else :
+        connection.execute.assert_called_once_with(
+            flows.SQL_UPSERT_FLOW_WABA,
+            {
+                "waba_id"                : "123",
+                "public_key"             : public_key,
+                "public_key_fingerprint" : fingerprint,
+                "private_key"            : private_key,
+                "secret_key"             : "worker-secret",
+            },
+        )
     output = capsys.readouterr().err
     assert "worker-secret" not in output
     assert private_key not in output
-    if write_recovers :
+    if failure is None :
         assert "INSERT INTO" not in output
     else :
         assert "INSERT INTO wa_agents.api_flow_encryption_keys" in output
@@ -285,3 +298,40 @@ def test_key_write_retries_with_the_same_key_pair(
         assert "PASTE_WORKER_ENCRYPTION_KEY_HERE" not in output
         assert f"'{public_key}'" in output
         assert "ON CONFLICT (business)" in output
+        assert "--stored-public-key flow-public-key.pem" in output
+
+
+def test_cli_uploads_stored_key_and_publishes_without_database( monkeypatch, tmp_path) -> None :
+    
+    _private_key, public_key, _fingerprint = flows.generate_flow_key_pair()
+    pem = tmp_path / "stored.pem"
+    pem.write_bytes(public_key.replace("\n", "\r\n").encode("ascii"))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "flows", "--waba-id", "123", "--flow-id", "456", "--phone-number-id", "111",
+            "--stored-public-key", str(pem),
+        ],
+    )
+    monkeypatch.setenv( "WA_TOKEN", "test-token")
+    monkeypatch.setattr( flows, "connect", Mock(side_effect = AssertionError))
+    monkeypatch.setattr( flows, "generate_flow_key_pair", Mock(side_effect = AssertionError))
+    get = Mock(side_effect = [
+        httpx.Response(200, json = {
+            "status" : "DRAFT", "whatsapp_business_account" : { "id" : "123" },
+        }),
+        httpx.Response(200, json = {
+            "data" : [ { "business_public_key_signature_status" : "VALID" } ],
+        }),
+    ])
+    post = Mock(return_value = httpx.Response( 200, json = { "success" : True }))
+    monkeypatch.setattr( flows.httpx, "get", get)
+    monkeypatch.setattr( flows.httpx, "post", post)
+    
+    flows.main()
+    
+    upload, publish = post.call_args_list
+    assert upload.args[0].endswith("/111/whatsapp_business_encryption")
+    assert upload.kwargs["data"] == { "business_public_key" : public_key }
+    assert publish.kwargs["url"].endswith("/456/publish")
