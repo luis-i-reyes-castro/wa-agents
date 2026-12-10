@@ -80,6 +80,7 @@ from .supabase import (
     SQL_UPSERT_FLOW_WABA,
     AsyncSupabaseStorage,
     SyncSupabaseStorage,
+    get_encryption_key,
 )
 
 
@@ -613,23 +614,31 @@ def provision_flow_waba(
         if not manual_db_fallback :
             raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
         
-        placeholder = "PASTE_WORKER_ENCRYPTION_KEY_HERE"
-        secret_key  = (
-            f"NULLIF(NULLIF($worker_key${placeholder}$worker_key$, "
-            f"{sql.Literal(placeholder).as_string()}), '')"
+        from pgpy import PGPMessage
+        from pgpy.constants import (
+            CompressionAlgorithm,
+            SymmetricKeyAlgorithm,
         )
-        statement = SQL_UPSERT_FLOW_WABA % {
+        
+        message = PGPMessage.new(
+            private_key,
+            compression = CompressionAlgorithm.Uncompressed,
+        )
+        encrypted = message.encrypt( get_encryption_key(), cipher = SymmetricKeyAlgorithm.AES256)
+        ciphertext = bytes(encrypted).hex()
+        statement = SQL_UPSERT_FLOW_WABA.replace(
+            "wa_agents.encrypt_text( %(private_key)s, %(secret_key)s)",
+            "%(private_key_encrypted)s",
+        ) % {
             "waba_id"                : sql.Literal(waba_id).as_string(),
             "public_key"             : sql.Literal(public_key).as_string(),
             "public_key_fingerprint" : sql.Literal(fingerprint).as_string(),
-            "private_key"            : sql.Literal(private_key).as_string(),
-            "secret_key"             : secret_key,
+            "private_key_encrypted"  : f"decode('{ciphertext}', 'hex')",
         }
         print(
             "Run the SQL below in the worker's database with a role that can write the key. "
-            f"Replace {placeholder} between the $worker_key$ delimiters "
-            "with the worker's ENCRYPTION_KEY. "
-            "The SQL contains the private key and should be kept confidential.",
+            "The private key is already encrypted with the local ENCRYPTION_KEY. "
+            "Run the statement as printed.",
             statement,
             sep  = "\n\n",
             file = sys.stderr,

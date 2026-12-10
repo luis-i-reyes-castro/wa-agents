@@ -1,10 +1,12 @@
 import json
+import re
 import sys
 
 import httpx
 import pytest
 
 from io import StringIO
+from pgpy import PGPMessage
 from psycopg.errors import InsufficientPrivilege
 from unittest.mock import Mock
 
@@ -271,12 +273,15 @@ def test_key_write_retries_with_the_same_key_pair(
     assert [ call.args for call in sleep.call_args_list ] == [ (1,), (2,) ]
     output = capsys.readouterr().err
     assert "worker-secret" not in output
+    assert private_key not in output
     if write_recovers :
         assert "INSERT INTO" not in output
-        assert private_key not in output
     else :
         assert "INSERT INTO wa_agents.api_flow_encryption_keys" in output
-        assert f"encrypt_text( '{private_key}', NULLIF(NULLIF(" in output
-        assert "$worker_key$PASTE_WORKER_ENCRYPTION_KEY_HERE$worker_key$" in output
+        encoded = re.search( r"decode\('([0-9a-f]+)', 'hex'\)", output)
+        assert encoded is not None
+        encrypted = PGPMessage.from_blob(bytes.fromhex(encoded[1]))
+        assert encrypted.decrypt("worker-secret").message == private_key
+        assert "PASTE_WORKER_ENCRYPTION_KEY_HERE" not in output
         assert f"'{public_key}'" in output
         assert "ON CONFLICT (business)" in output

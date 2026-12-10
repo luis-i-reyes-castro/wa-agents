@@ -973,9 +973,9 @@ This URL structure matches the worker's `/flows/{waba_id}` route; Meta does not 
 Each `--phone-number-id` selects a registered number for provisioning.
 Supplying those options generates a new WABA key pair before creating the Flow, using the database and encryption settings above.
 Omit `--phone-number-id` to use already-provisioned encryption keys.
-If the database write fails three times, the CLI prints the key's SQL upsert to stderr.
-Replace `PASTE_WORKER_ENCRYPTION_KEY_HERE` between the two `$worker_key$` delimiters with the worker's `ENCRYPTION_KEY`, then run the SQL in the worker's database with a role that can write the key.
-The SQL contains the private key, so keep it out of shared logs and messages.
+If the database write fails three times, the CLI encrypts the private key locally with `ENCRYPTION_KEY` and prints the SQL upsert to stderr.
+Set the CLI's `ENCRYPTION_KEY` to the same value as the deployed worker's before running the command.
+Run the printed SQL as-is in the worker's database with a role that can write the key.
 When the statement returns a row and commits, type `saved` in the same terminal to upload the matching public key to Meta and continue.
 Local file checks run before provisioning; Meta validates the Flow definition before the script attempts publication.
 The command prints the complete endpoint URI on stderr before creating the draft, followed by the draft ID.
