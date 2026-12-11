@@ -979,6 +979,8 @@ Run the printed SQL as-is in the worker's database with a role that can write th
 When the statement returns a row and commits, save its `public_key` value as `flow-public-key.pem`.
 Repeat the original command with `--stored-public-key flow-public-key.pem` to upload the stored key to Meta and continue without a database connection.
 Local file checks run before provisioning; Meta validates the Flow definition before the script attempts publication.
+For endpoint-backed Flows, the CLI checks that the public POST route responds before provisioning keys, creating a draft, or publishing an existing draft.
+Meta still runs its encrypted endpoint health check at publication.
 The command prints the complete endpoint URI on stderr before creating the draft, followed by the draft ID.
 The published ID, status, and complete endpoint URI (when supplied) are returned as JSON on stdout.
 If publication fails, the CLI reports the draft ID and any blockers returned by Meta.

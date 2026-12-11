@@ -14,7 +14,6 @@ from psycopg.errors import (
 from unittest.mock import Mock
 
 from wa_agents import flows
-from wa_agents.io_functions import MetaGraphError
 
 
 @pytest.fixture
@@ -81,6 +80,7 @@ def test_cli_combines_provisioning_and_endpoint_flow(
         "--endpoint-base-uri", f"https://example.com/flows{trailing_slash}",
     ])
     post.side_effect = [
+        httpx.Response( 400, text = "Invalid JSON"),
         httpx.Response( 200, json = { "id" : "456" }),
         httpx.Response( 200, json = { "success" : True }),
     ]
@@ -89,7 +89,10 @@ def test_cli_combines_provisioning_and_endpoint_flow(
     provision.assert_called_once_with(
         "123", [ "111", "222" ], manual_db_fallback = True, stored_public_key = None,
     )
-    payload = post.call_args_list[0].kwargs["json"]
+    probe, create, _publish = post.call_args_list
+    assert probe.args == ("https://example.com/flows/123",)
+    assert probe.kwargs["content"] == b"{"
+    payload = create.kwargs["json"]
     assert payload["name"] == "Support v2"
     assert payload["categories"] == [ "CUSTOMER_SUPPORT", "CONTACT_US" ]
     assert payload["endpoint_uri"] == "https://example.com/flows/123"
@@ -157,7 +160,11 @@ def test_cli_stops_on_meta_failure( cli, capsys, stage) -> None :
             },
         },
     )
-    with pytest.raises(( MetaGraphError, RuntimeError)) as error :
+    if stage in { "publish", "unconfirmed" } :
+        error_type = SystemExit
+    else :
+        error_type = RuntimeError
+    with pytest.raises(error_type) as error :
         flows.main()
     
     provision.assert_not_called()
@@ -190,7 +197,10 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
             "whatsapp_business_account" : { "id" : "123" },
         },
     )
-    post.return_value = httpx.Response( 200, json = { "success" : True })
+    post.side_effect = [
+        httpx.Response( 400, text = "Invalid JSON"),
+        httpx.Response( 200, json = { "success" : True }),
+    ]
     
     flows.main()
     
@@ -198,7 +208,8 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
         provision.assert_called_once_with(
             "123", [ "111" ], manual_db_fallback = True, stored_public_key = None,
         )
-        assert post.call_count == 1
+        assert post.call_count == 2
+        assert post.call_args_list[0].args == ("https://example.com/flows/123",)
         assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
     else :
         provision.assert_not_called()
@@ -225,6 +236,37 @@ def test_cli_rejects_draft_from_another_waba( cli) -> None :
     
     provision.assert_not_called()
     post.assert_not_called()
+
+
+@pytest.mark.parametrize( "existing_draft", [ False, True ])
+def test_cli_stops_before_key_write_or_draft_mutation_on_gateway_error(
+    cli, existing_draft,
+) -> None :
+    
+    path, provision, post = cli
+    endpoint = "https://example.com/flows/123"
+    if existing_draft :
+        sys.argv[:] = [ "flows", "--waba-id", "123", "--flow-id", "456" ]
+        flows.httpx.get.return_value = httpx.Response(200, json = {
+            "status"                    : "DRAFT",
+            "endpoint_uri"              : endpoint,
+            "whatsapp_business_account" : { "id" : "123" },
+        })
+    else :
+        path.write_text('{"data_api_version": "3.0", "screens": []}', encoding = "utf-8")
+        sys.argv.extend([ "--endpoint-base-uri", "https://example.com/flows" ])
+    sys.argv.extend([ "--phone-number-id", "111" ])
+    post.return_value = httpx.Response(
+        403,
+        headers = { "x-amzn-errortype" : "MissingAuthenticationTokenException" },
+    )
+    
+    with pytest.raises( SystemExit, match = "HTTP 403 MissingAuthenticationTokenException") :
+        flows.main()
+    
+    provision.assert_not_called()
+    assert post.call_args_list[0].args == (endpoint,)
+    assert post.call_count == 1
 
 
 @pytest.mark.parametrize(
@@ -319,19 +361,26 @@ def test_cli_uploads_stored_key_and_publishes_without_database( monkeypatch, tmp
     monkeypatch.setattr( flows, "generate_flow_key_pair", Mock(side_effect = AssertionError))
     get = Mock(side_effect = [
         httpx.Response(200, json = {
-            "status" : "DRAFT", "whatsapp_business_account" : { "id" : "123" },
+            "status"                    : "DRAFT",
+            "endpoint_uri"              : "https://example.com/flows/123",
+            "whatsapp_business_account" : { "id" : "123" },
         }),
         httpx.Response(200, json = {
             "data" : [ { "business_public_key_signature_status" : "VALID" } ],
         }),
     ])
-    post = Mock(return_value = httpx.Response( 200, json = { "success" : True }))
+    post = Mock(side_effect = [
+        httpx.Response( 400, text = "Invalid JSON"),
+        httpx.Response( 200, json = { "success" : True }),
+        httpx.Response( 200, json = { "success" : True }),
+    ])
     monkeypatch.setattr( flows.httpx, "get", get)
     monkeypatch.setattr( flows.httpx, "post", post)
     
     flows.main()
     
-    upload, publish = post.call_args_list
+    probe, upload, publish = post.call_args_list
+    assert probe.args == ("https://example.com/flows/123",)
     assert upload.args[0].endswith("/111/whatsapp_business_encryption")
     assert upload.kwargs["data"] == { "business_public_key" : public_key }
     assert publish.kwargs["url"].endswith("/456/publish")

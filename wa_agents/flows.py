@@ -780,8 +780,9 @@ def main() -> None :
         ) :
             parser.error(f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri")
     
-    flow_id = args.flow_id
-    result  = { "waba_id" : args.waba_id }
+    flow_id      = args.flow_id
+    endpoint_uri = None
+    result       = { "waba_id" : args.waba_id }
     if args.flow_id :
         response = httpx.get(
             f"{META_GRAPH_API_URL}/{flow_id}",
@@ -798,8 +799,9 @@ def main() -> None :
             parser.error(
                 f"In {here()}: Flow {flow_id} does not belong to WABA {args.waba_id}"
             )
-        if draft.get("endpoint_uri") :
-            result["endpoint_uri"] = draft["endpoint_uri"]
+        endpoint_uri = draft.get("endpoint_uri")
+        if endpoint_uri :
+            result["endpoint_uri"] = endpoint_uri
         
         flow_status = draft.get("status")
         if flow_status == "PUBLISHED" :
@@ -813,6 +815,32 @@ def main() -> None :
             parser.error(
                 f"In {here()}: Flow {flow_id} has validation errors: "
                 f"{json.dumps(draft['validation_errors'])}"
+            )
+    elif args.endpoint_base_uri :
+        endpoint_uri = f"{args.endpoint_base_uri.rstrip('/')}/{args.waba_id}"
+        result["endpoint_uri"] = endpoint_uri
+    
+    if endpoint_uri :
+        print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
+        # The worker rejects malformed JSON before looking up a WABA or decrypting a request.
+        try :
+            probe = httpx.post(
+                endpoint_uri,
+                content = b"{",
+                headers = { "Content-Type" : "application/json" },
+                timeout = 10,
+            )
+        except httpx.RequestError as ex :
+            raise SystemExit(f"Flow endpoint POST failed at {endpoint_uri}: {ex}") from ex
+        if (
+            ( not probe.is_success                    ) and
+            ( probe.status_code not in {400, 421, 422} )
+        ) :
+            detail = probe.headers.get( "x-amzn-errortype", probe.reason_phrase)
+            raise SystemExit(
+                f"Flow endpoint POST rejected at {endpoint_uri}: "
+                f"HTTP {probe.status_code} {detail}. "
+                "Verify the public route forwards POST requests to the Flow worker."
             )
     
     if args.phone_number_ids :
@@ -831,11 +859,8 @@ def main() -> None :
             "flow_json"  : flow_json,
             "publish"    : False,
         }
-        if args.endpoint_base_uri :
-            endpoint_uri = f"{args.endpoint_base_uri.rstrip('/')}/{args.waba_id}"
+        if endpoint_uri :
             payload["endpoint_uri"] = endpoint_uri
-            result["endpoint_uri"]  = endpoint_uri
-            print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
         
         response = httpx.post(
             url     = f"{META_GRAPH_API_URL}/{args.waba_id}/flows",
@@ -885,7 +910,7 @@ def main() -> None :
                 for error in entity.get("errors", []) :
                     if description := error.get("error_description") :
                         message += f"\n{description}"
-            raise RuntimeError(
+            raise SystemExit(
                 f"{message}\nRetry with --waba-id {args.waba_id} --flow-id {flow_id}"
             ) from ex
         result.update({ "flow_id" : flow_id, "flow_status" : "PUBLISHED" })
