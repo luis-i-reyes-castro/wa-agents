@@ -50,7 +50,6 @@ from fastapi.responses import PlainTextResponse
 from psycopg import (
     Error as PsycopgError,
     connect,
-    sql,
 )
 from pydantic import (
     BaseModel,
@@ -566,102 +565,31 @@ def upload_flow_public_key( phone_number_id : str, public_key : str) -> None :
     parse_graph_response(response)
 
 
-def _persist_flow_waba_key(
-    waba_id           : str,
-    *,
-    database_url      : str | None,
-    manual_db_fallback: bool,
-) -> tuple[str, str] :
-    """
-    Persist a new WABA key pair or print the manual upsert and exit the CLI
-    """
-    private_key, public_key, fingerprint = generate_flow_key_pair()
-    try :
-        if manual_db_fallback :
-            with connect(database_url or get_database_url()) as connection :
-                record = connection.execute(
-                    SQL_UPSERT_FLOW_WABA,
-                    {
-                        "waba_id"                : waba_id,
-                        "public_key"             : public_key,
-                        "public_key_fingerprint" : fingerprint,
-                        "private_key"            : private_key,
-                        "secret_key"             : get_encryption_key(),
-                    },
-                ).fetchone()
-        else :
-            storage = SyncSupabaseStorage(database_url)
-            record = storage.upsert_flow_waba( waba_id, public_key, fingerprint, private_key)
-    except ( PsycopgError, RuntimeError) as ex :
-        if not manual_db_fallback :
-            raise
-        detail = type(ex).__name__
-    else :
-        if record :
-            return public_key, fingerprint
-        if not manual_db_fallback :
-            raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
-        detail = "no row returned for the WABA"
-    
-    from pgpy import PGPMessage
-    from pgpy.constants import (
-        CompressionAlgorithm,
-        SymmetricKeyAlgorithm,
-    )
-    
-    message = PGPMessage.new( private_key, compression = CompressionAlgorithm.Uncompressed)
-    encrypted = message.encrypt( get_encryption_key(), cipher = SymmetricKeyAlgorithm.AES256)
-    ciphertext = bytes(encrypted).hex()
-    statement = SQL_UPSERT_FLOW_WABA.replace(
-        "wa_agents.encrypt_text( %(private_key)s, %(secret_key)s)",
-        "%(private_key_encrypted)s",
-    ) % {
-        "waba_id"                : sql.Literal(waba_id).as_string(),
-        "public_key"             : sql.Literal(public_key).as_string(),
-        "public_key_fingerprint" : sql.Literal(fingerprint).as_string(),
-        "private_key_encrypted"  : f"decode('{ciphertext}', 'hex')",
-    }
-    print(
-        f"Flow key database write failed ({detail}). "
-        "Run the SQL below as printed in the worker's database.",
-        statement,
-        "After the statement returns a row and commits, save the public_key column "
-        "as flow-public-key.pem. Run your original command again with "
-        "--stored-public-key flow-public-key.pem to upload that key and continue.",
-        sep  = "\n\n",
-        file = sys.stderr,
-    )
-    raise SystemExit(1)
-
-
 def provision_flow_waba(
-    waba_id           : str,
-    phone_number_ids  : list[str],
+    waba_id          : str,
+    phone_number_ids : list[str],
     *,
-    database_url      : str | None = None,
-    manual_db_fallback: bool = False,
-    stored_public_key : str | None = None,
+    database_url     : str | None = None,
 ) -> dict[str, Any] :
     """
-    Upload and verify a new or manually persisted WABA Flow key pair \\
+    Generate, persist, upload, and verify one WABA's Flow key pair \\
     Args:
-        waba_id            : Meta WhatsApp Business Account ID
-        phone_number_ids   : Phone-number IDs that belong to the WABA
-        database_url       : Optional PostgreSQL connection URL override
-        manual_db_fallback : Print the manual upsert and exit after a failed write
-        stored_public_key  : Canonical PEM from a committed WABA key row
+        waba_id          : Meta WhatsApp Business Account ID
+        phone_number_ids : Phone-number IDs that belong to the WABA
+        database_url     : Optional PostgreSQL connection URL override
     Returns:
         Provisioned WABA, phone-number IDs, key fingerprint, and timestamp
     """
-    if stored_public_key is None :
-        public_key, fingerprint = _persist_flow_waba_key(
-            waba_id,
-            database_url       = database_url,
-            manual_db_fallback = manual_db_fallback,
-        )
-    else :
-        public_key = stored_public_key
-        fingerprint = hashlib.sha256(public_key.encode("ascii")).hexdigest()
+    private_key, public_key, fingerprint = generate_flow_key_pair()
+    storage = SyncSupabaseStorage(database_url)
+    record  = storage.upsert_flow_waba(
+        waba_id,
+        public_key,
+        fingerprint,
+        private_key,
+    )
+    if not record :
+        raise RuntimeError(f"In {here()}: Unable to persist WhatsApp Flow WABA key")
     
     for phone_number_id in phone_number_ids :
         try :
@@ -671,13 +599,17 @@ def provision_flow_waba(
                 headers = write_headers( content_type = False),
                 timeout = 30,
             )
-            keys = parse_graph_response(response).get("data", [])
+            keys = parse_graph_response(response).get( "data", [])
+        
         except ( MetaGraphError, httpx.RequestError) as ex :
             raise RuntimeError(
                 f"In {here()}: Flow key provisioning failed for '{phone_number_id}': {ex}"
             ) from ex
         
-        signature = keys[0].get("business_public_key_signature_status") if keys else None
+        signature = (
+            keys[0].get("business_public_key_signature_status")
+            if keys else None
+        )
         if signature != "VALID" :
             raise RuntimeError(
                 f"In {here()}: Meta Flow key signature for '{phone_number_id}': "
@@ -707,11 +639,6 @@ def main() -> None :
         dest     = "phone_number_ids",
         help     = "Provision a new key pair for these numbers; repeat for each number",
     )
-    parser.add_argument(
-        "--stored-public-key",
-        type = Path,
-        help = "PEM from the committed WABA key row to upload after manual provisioning",
-    )
     flow_source = parser.add_mutually_exclusive_group()
     flow_source.add_argument(
         "--flow-json",
@@ -733,21 +660,6 @@ def main() -> None :
         help = "Public endpoint base URL without the WABA ID, e.g. https://host/flows",
     )
     args = parser.parse_args()
-    
-    stored_public_key = None
-    if args.stored_public_key :
-        if not args.phone_number_ids :
-            parser.error(f"In {here()}: --stored-public-key requires --phone-number-id")
-        try :
-            public_key = serialization.load_pem_public_key(args.stored_public_key.read_bytes())
-        except ( OSError, ValueError) as ex :
-            parser.error(f"In {here()}: Cannot read the stored public key: {ex}")
-        if not isinstance( public_key, rsa.RSAPublicKey) :
-            parser.error(f"In {here()}: The stored public key must be an RSA public key")
-        stored_public_key = public_key.public_bytes(
-            encoding = serialization.Encoding.PEM,
-            format   = serialization.PublicFormat.SubjectPublicKeyInfo,
-        ).decode("ascii")
     
     if not (
         ( args.phone_number_ids ) or
@@ -780,26 +692,59 @@ def main() -> None :
         ) :
             parser.error(f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri")
     
+    if args.phone_number_ids :
+        try :
+            secret_key = get_encryption_key()
+            with connect(
+                get_database_url(),
+                connect_timeout = 10,
+                options         = "-c statement_timeout=10000",
+            ) as connection :
+                # Plan the real upsert to check permissions without writing a key.
+                connection.execute(
+                    "EXPLAIN " + SQL_UPSERT_FLOW_WABA,
+                    {
+                        "waba_id"                : args.waba_id,
+                        "public_key"             : "preflight",
+                        "public_key_fingerprint" : "0" * 64,
+                        "private_key"            : "preflight",
+                        "secret_key"             : secret_key,
+                    },
+                )
+        except ( PsycopgError, RuntimeError) as ex :
+            raise SystemExit(
+                f"In {here()}: Database preflight failed ({type(ex).__name__}). "
+                "Check the database connection settings, ENCRYPTION_KEY, and "
+                "SELECT/INSERT/UPDATE permissions for Flow key provisioning. "
+                "No keys were provisioned and no Flow was created or published."
+            ) from ex
+    
     flow_id      = args.flow_id
+    flow_name    = args.flow_name or ( args.flow_json.stem if args.flow_json else flow_id )
     endpoint_uri = None
     result       = { "waba_id" : args.waba_id }
+    
     if args.flow_id :
         response = httpx.get(
             f"{META_GRAPH_API_URL}/{flow_id}",
             headers = write_headers( content_type = False),
             params  = {
                 "fields" : (
-                    "status,validation_errors,endpoint_uri,whatsapp_business_account"
+                    "name,status,validation_errors,"
+                    "endpoint_uri,whatsapp_business_account"
                 ),
             },
             timeout = 30,
         )
+        
         draft = parse_graph_response(response)
         if ( draft.get("whatsapp_business_account") or {} ).get("id") != args.waba_id :
             parser.error(
                 f"In {here()}: Flow {flow_id} does not belong to WABA {args.waba_id}"
             )
+        
         endpoint_uri = draft.get("endpoint_uri")
+        flow_name    = draft.get("name") or flow_id
         if endpoint_uri :
             result["endpoint_uri"] = endpoint_uri
         
@@ -811,10 +756,12 @@ def main() -> None :
         
         if flow_status != "DRAFT" :
             parser.error(f"In {here()}: Flow {flow_id} is not a draft")
+        
         if draft.get("validation_errors") :
             parser.error(
                 f"In {here()}: Flow {flow_id} has validation errors: "
                 f"{json.dumps(draft['validation_errors'])}"
+            
             )
     elif args.endpoint_base_uri :
         endpoint_uri = f"{args.endpoint_base_uri.rstrip('/')}/{args.waba_id}"
@@ -822,39 +769,17 @@ def main() -> None :
     
     if endpoint_uri :
         print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
-        # The worker rejects malformed JSON before looking up a WABA or decrypting a request.
-        try :
-            probe = httpx.post(
-                endpoint_uri,
-                content = b"{",
-                headers = { "Content-Type" : "application/json" },
-                timeout = 10,
-            )
-        except httpx.RequestError as ex :
-            raise SystemExit(f"Flow endpoint POST failed at {endpoint_uri}: {ex}") from ex
-        if (
-            ( not probe.is_success                    ) and
-            ( probe.status_code not in {400, 421, 422} )
-        ) :
-            detail = probe.headers.get( "x-amzn-errortype", probe.reason_phrase)
-            raise SystemExit(
-                f"Flow endpoint POST rejected at {endpoint_uri}: "
-                f"HTTP {probe.status_code} {detail}. "
-                "Verify the public route forwards POST requests to the Flow worker."
-            )
     
     if args.phone_number_ids :
         result.update(provision_flow_waba(
             args.waba_id,
             args.phone_number_ids,
-            manual_db_fallback = True,
-            stored_public_key  = stored_public_key,
         ))
     
     if args.flow_json :
         headers = write_headers()
         payload = {
-            "name"       : args.flow_name or args.flow_json.stem,
+            "name"       : flow_name,
             "categories" : args.flow_category or [ "OTHER" ],
             "flow_json"  : flow_json,
             "publish"    : False,
@@ -884,7 +809,30 @@ def main() -> None :
                 f"{json.dumps(created)}"
             )
         
-    if flow_id :
+    endpoint_issue = None
+    if endpoint_uri :
+        # This checks routing only; Meta checks encrypted endpoint health at publication.
+        try :
+            probe = httpx.post(
+                endpoint_uri,
+                content = b"{",
+                headers = { "Content-Type" : "application/json" },
+                timeout = 10,
+            )
+        except httpx.RequestError as ex :
+            endpoint_issue = f"Endpoint connection failed ({type(ex).__name__})."
+        else :
+            if (
+                ( not probe.is_success                       ) and
+                ( probe.status_code not in { 400, 421, 422 } )
+            ) :
+                detail = probe.headers.get( "x-amzn-errortype", probe.reason_phrase)
+                endpoint_issue = f"Endpoint returned HTTP {probe.status_code} {detail}."
+    
+    if (
+        ( flow_id                ) and
+        ( endpoint_issue is None )
+    ) :
         try :
             response = httpx.post(
                 url     = f"{META_GRAPH_API_URL}/{flow_id}/publish",
@@ -894,8 +842,11 @@ def main() -> None :
             published = parse_graph_response(response)
             if published.get("success") is not True :
                 raise MetaGraphError("Meta did not confirm publication")
+        
         except ( MetaGraphError, httpx.RequestError) as ex :
-            message = f"In {here()}: Could not confirm publication of Flow {flow_id}: {ex}"
+            message = (
+                f"In {here()}: Could not confirm publication of Flow {flow_id}: {ex}"
+            )
             try :
                 response = httpx.get(
                     f"{META_GRAPH_API_URL}/{flow_id}",
@@ -904,16 +855,55 @@ def main() -> None :
                     timeout = 30,
                 )
                 health = parse_graph_response(response).get("health_status") or {}
+            
             except ( MetaGraphError, httpx.RequestError) :
                 health = {}
-            for entity in health.get("entities", []) :
-                for error in entity.get("errors", []) :
+            
+            for entity in health.get( "entities", []) :
+                for error in entity.get( "errors", []) :
                     if description := error.get("error_description") :
                         message += f"\n{description}"
-            raise SystemExit(
-                f"{message}\nRetry with --waba-id {args.waba_id} --flow-id {flow_id}"
-            ) from ex
-        result.update({ "flow_id" : flow_id, "flow_status" : "PUBLISHED" })
+            
+            if (
+                ( isinstance( ex, MetaGraphError) ) and
+                ( endpoint_uri                    ) and
+                (
+                    ( "endpoint" in message.lower()     ) or
+                    ( "health check" in message.lower() )
+                )
+            ) :
+                endpoint_issue = message
+            else :
+                raise SystemExit(
+                    f"{message}\nRetry with "
+                    f"--waba-id {args.waba_id} --flow-id {flow_id}"
+                ) from ex
+        else :
+            result.update({ "flow_id" : flow_id, "flow_status" : "PUBLISHED" })
+    
+    if endpoint_issue :
+        result.update(
+            flow_id             = flow_id,
+            flow_status         = "DRAFT",
+            publication_pending = True,
+        )
+        print(json.dumps( result, indent = 2))
+        print(
+            f"\nFlow '{flow_name}' ({flow_id}) is saved as a DRAFT. "
+            f"Publication is waiting for endpoint setup.\n\n"
+            f"Implement or configure the Flow endpoint at:\n"
+            f"  {endpoint_uri}\n"
+            f"Allow public HTTPS POST requests to reach the worker and ensure it can "
+            f"decrypt and answer Meta's health check with the provisioned WABA key.\n\n"
+            f"Once the endpoint is ready, open:\n"
+            f"  WhatsApp Manager → Flows → {flow_name} → Health check (GOOD) → Publish\n\n"
+            f"Keep this draft and the existing encryption key; "
+            f"neither needs to be created again.\n"
+            f"Alternatively, retry publication from the terminal:\n"
+            f"  python -m wa_agents.flows --waba-id {args.waba_id} --flow-id {flow_id}\n\n"
+            f"Check details: {endpoint_issue}"
+        )
+        raise SystemExit(0)
     
     print(json.dumps( result, indent = 2))
 
