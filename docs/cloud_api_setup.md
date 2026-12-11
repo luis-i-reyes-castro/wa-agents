@@ -1,5 +1,22 @@
 # 📱 WhatsApp Cloud API Setup
 
+## Scope: Cloud API, Not Coexistence
+
+**These instructions are for standalone WhatsApp Cloud API setup, NOT for WhatsApp Business App Coexistence.**
+
+**Empirical finding from our deployments:** completing this Cloud API setup requires `POST /<PHONE_NUMBER_ID>/register`.
+Calling `POST /<WABA_ID>/subscribed_apps` did not complete registration or resolve the setup problem; it is not a substitute for `/register`.
+This finding was established through testing, not from Meta documentation; we have not found this distinction documented by Meta.
+
+The `subscribe_to_waba()` and `async_subscribe_to_waba()` helpers in [`io_functions.py`](../wa_agents/io_functions.py) call `/subscribed_apps` only.
+They do not register the phone number.
+For the Cloud API setup covered here, perform the `/register` call in section 3.
+
+**SOFIA's Coexistence implementation calls `POST /<WABA_ID>/subscribed_apps` and does not call `POST /<PHONE_NUMBER_ID>/register`.**
+After Embedded Signup, it subscribes the app to the WABA, discovers eligible phones, and requests contact/history synchronization.
+This describes our application's calls, not any registration Meta may perform internally during Embedded Signup.
+See the SOFIA [Embedded Signup process](../../sofia-server/backend/docs/whatsapp_embedded_signup_process.md) for the surrounding Coexistence workflow.
+
 ## 1. Setup Credentials File
 
 In our `.env` file:
@@ -48,8 +65,8 @@ Reload the environment variables: `source .env`
 
 ## 3. Registration Flow
 
-After adding the phone number in **WhatsApp Manager**, it shows as either Online or **Pending**. Either way, we need to complete the number's registration via API:
-
+After adding the phone number in **WhatsApp Manager**, it shows as either Online or **Pending**.
+Either way, complete the number's registration with `POST /<PHONE_NUMBER_ID>/register`; a successful `/subscribed_apps` call does not replace this step:
 ```bash
 curl -i -X POST \
   "https://graph.facebook.com/v23.0/$WA_NUMBER_ID/register" \

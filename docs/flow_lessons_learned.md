@@ -1,0 +1,126 @@
+# WhatsApp Flow Lessons Learned
+
+These lessons cover validation, deployment, and recovery when bringing an endpoint-backed Flow into service.
+For the normal creation, key provisioning, and publication procedure, use the [Flow setup guide](flow_setup.md).
+For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
+
+## Check Database Access Before Provisioning
+
+Outdated database credentials can prevent key persistence even when the Meta credentials are valid.
+The CLI now checks connectivity and the key upsert's SELECT/INSERT/UPDATE permissions before generating keys or making Meta requests when `--phone-number-id` is supplied.
+The check plans the upsert without executing it.
+It does not guarantee that runtime constraints, row-level policies, or a later connection failure will allow the eventual write.
+
+Correct the database credentials or permissions before retrying provisioning.
+The manual INSERT-printing fallback and its `--stored-public-key` recovery option have been removed.
+The CLI no longer requires PGPy or standard-imghdr.
+
+## Keep the Draft When Endpoint Setup Is Incomplete
+
+Draft creation and key provisioning can succeed before the public Flow route is ready.
+A blocked gateway route or failed encrypted health check should lead to endpoint configuration and publication of the existing draft.
+It does not require another draft or another key pair.
+
+Use the endpoint URI and draft ID printed by the CLI.
+After configuring the endpoint, use **WhatsApp Manager → Flows → Your flow → Health check (GOOD) → Publish**, or retry with `--waba-id` and `--flow-id`.
+Omit `--phone-number-id` on a publication-only retry to preserve the key pair.
+
+Pending endpoint setup exits with status 0 and prints `flow_status: "DRAFT"` plus `publication_pending: true` before the human-readable instructions.
+Check the reported status rather than treating exit status 0 as proof of publication.
+Drafts are not automatically registered in `api_flows`, so database lookup by Flow name is not available for this recovery path.
+
+## Flow Builder Validation
+
+### Text Inputs Do Not Have a `sensitive` Property
+
+`TextInput` accepts supported properties such as `input-type`.
+Use `"input-type": "password"` or `"passcode"` when the client should mask an entry.
+The data exchanged with the endpoint is encrypted independently of the input's display type.
+
+### The Routing Model Contains Forward Edges Only
+
+Declare the screens that may follow each screen.
+Do not add reverse edges for the client's Back behavior.
+Returning the same screen with an error after a `data_exchange` is an endpoint response and does not require a self-edge.
+
+For example, a service-selection screen can lead to either rewards identification or credit identification.
+The credit path can then advance through an OTP screen to its result screen.
+Declare those forward transitions without adding reverse or self-edges for navigation or validation errors.
+
+## Diagnose Endpoint Failures by HTTP Response
+
+The response format helps identify which layer rejected the request:
+
+- nginx HTML `403`: check the host nginx `location` rules and the installed/enabled configuration; the request may have been rejected before FastAPI.
+- nginx HTML `502`: check container status, the published port, and the nginx upstream; nginx could not obtain a valid backend response.
+- Plain-text `404 Unknown WABA`: the request reached the Flow service, but the WABA key record was not available; check `api_flow_encryption_keys` and the worker's database configuration.
+- Plain-text decryption error: check that Meta's public key matches the stored private key and that the request envelope is valid; if the key pair is mismatched, reprovision it and retry the health check.
+- Encrypted HTTP `200`: the endpoint decrypted and processed the request; confirm the recorded result in `api_flow_data_exchanges`.
+
+A wrong or missing FastAPI route normally produces FastAPI's JSON `404`, rather than nginx's HTML `403`.
+The CLI's malformed-JSON probe checks route reachability only; Meta's encrypted health check verifies the key pair and endpoint together.
+
+## Deploy the Flow Route Separately from the Webhook Route
+
+An exact nginx location such as `location = /my-bot` accepts only that app's webhook path.
+It does not match `/flows/<WABA_ID>`.
+The Flow endpoint needs its own narrowly scoped proxy rule and stays independent of the per-app callbacks.
+The same routing requirement applies when an API gateway fronts the worker.
+
+The checked-in nginx file is not necessarily the active file.
+Verify the file installed under `/etc/nginx/sites-available`, its symlink under `/etc/nginx/sites-enabled`, and the output of `nginx -t`.
+
+When a deployment changes the deployment script itself, update the local script before starting it or run the deployment again.
+A process that began from the old script cannot be relied upon to execute newly added deployment steps.
+
+## A Published Flow Can Still Fall Back to Buttons
+
+The case handler launches a Flow only when `get_active_flow()` finds an active definition for the WABA and application `flow_key`.
+A Flow can be published in Meta while that database row is absent.
+In that case, Flow launch returns false and a chatbot configured with a button-message fallback uses that fallback.
+
+Confirm all of the following:
+
+- the WABA ID matches the receiving business;
+- the Flow ID is the published Meta ID;
+- the application `flow_key` matches the handler constant;
+- `handler_key` resolves to the intended case handler;
+- `flow_status` is `PUBLISHED`;
+- `is_active` is true.
+
+## Preserve Configuration When Resetting Test State
+
+Persistent configuration includes businesses, phone numbers, case-handler routes, WABA encryption keys, and Flow definitions.
+Contact test state includes contact profiles, messaging and queue records, case-handler state and leases, Flow sessions, and session-bound exchanges.
+
+Routine testing should reset only contact test state.
+Do not use [`clean_slate.sql`](../.scripts/danger_zone/clean_slate.sql) for that purpose: it intentionally truncates both categories, including WABA keys and Flow definitions.
+Use [`reset_contact.sql`](../.scripts/danger_zone/reset_contact.sql) for one contact, or [`reset_phone_number.sql`](../.scripts/danger_zone/reset_phone_number.sql) for every contact under one WhatsApp phone number.
+
+Both reset scripts preserve businesses, phone numbers, contacts, synchronized WhatsApp Business app contact metadata, routes, WABA keys, Flow definitions, WABA-level health exchanges, and Flow webhook events.
+They delete the matching contacts' transient messaging and case-handler state.
+The reset affects database state only; it does not delete messages from the user's WhatsApp client or media bytes from external object storage.
+
+## Recover After a Full Clean Slate
+
+`clean_slate.sql` removes the WABA's private key and Flow definitions.
+Seeding businesses and handler routes does not recreate either one.
+Recovery requires:
+
+1. Seed the WhatsApp businesses and business-wide routes.
+2. Re-run WABA provisioning to generate, store, upload, and verify a new key pair.
+3. Re-register every published Flow definition.
+4. Run Flow Builder's health check again.
+5. Confirm that a `ping` exchange completed with HTTP 200 and no error.
+6. Send a normal message and confirm that the case handler launches the Flow rather than its fallback.
+
+The public-key indicator in Flow Builder may remain green after the database private key has been deleted because Meta still has the old public key.
+Only a successful encrypted health check proves that Meta's current public key matches the private key available to the endpoint.
+
+## Lifecycle Webhooks Are Audit Events
+
+Webhook changes with `field: "flows"` are accepted as `WhatsApp_IB_FlowEvent`.
+Known examples include `FLOW_STATUS_CHANGE` and `ENDPOINT_AVAILABILITY`.
+Event-specific fields are preserved and the event is stored in `api_flow_events`.
+
+These events currently do not provision keys, register definitions, update Flow status, or repair endpoint availability.

@@ -1,4 +1,4 @@
-# WhatsApp Flows Message Sequence
+# WhatsApp Flow Mechanics
 
 WhatsApp Flows use two separate communication channels:
 
