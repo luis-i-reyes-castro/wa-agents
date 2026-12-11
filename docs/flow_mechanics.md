@@ -437,6 +437,12 @@ returns:
 }
 ```
 
+The listener handles this completion webhook even when the worker hosts the Flow data endpoint.
+For a reply containing a Flow token, it calls `complete_flow_session()` before enqueueing the message for the worker.
+That call marks the session completed and encrypts the completion data in PostgreSQL using `ENCRYPTION_KEY`.
+The listener therefore needs the same existing database-encryption key as the worker and provisioning CLI.
+If the key is missing, completion processing raises an error and the webhook returns HTTP 500 without enqueueing the completion message.
+
 If the completion contains picker uploads, `nfm_reply.media` returns ordinary
 `WhatsApp_IB_MediaData` descriptors grouped by component name. Flow's `file_name`
 field is exposed as `filename`. Download selected files through the same verified

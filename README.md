@@ -59,8 +59,10 @@ See [`docs/api_worker_mechanics.md`](docs/api_worker_mechanics.md) for the queue
 
 ### PostgreSQL storage (required)
 
-Both services use the same database configuration; the combined server uses their union.
-Supply one connection URL unless the queue/storage is constructed with an explicit `database_url`.
+Each project has one database, one listener, and one worker; the listener and worker may run separately or in a combined server.
+Always use the same database connection URL and credentials for both roles and for the project's provisioning CLI.
+Choose `SUPABASE_DB_CONNECTION_URL_IPv4` or its IPv6-named alternative and supply the same value to every process.
+An explicit `database_url` passed to queue/storage constructors must point to that same project database with the same credentials.
 
 | Variable                          | Requirement | Value / behavior |
 | --------------------------------- | ----------- | ---------------- |
@@ -113,6 +115,11 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | `ENCRYPTION_KEY`  | Listener | Processing Flow-completion webhook messages, which persist encrypted completion data. Use the same key as the worker. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
+For Flows, inject the same existing `ENCRYPTION_KEY` into the listener, worker, and provisioning CLI.
+It is the shared database-encryption secret, not the RSA key pair used for Meta's encrypted Flow endpoint.
+The listener encrypts completion data in `complete_flow_session()` before enqueueing the final `nfm_reply` message.
+Without the key, that webhook returns HTTP 500 and the worker does not receive the completion message, so completion-dependent actions cannot run.
+The listener's `/healthz` checks database connectivity, not this key requirement; verify an actual Flow completion before release.
 Meta app IDs and app secrets are supplied through the constructor's `apps` definitions, not package environment variables.
 The combined server needs all variables applicable to its listener and worker features.
 The connection-taking signup functions accept an explicit `secret_key`; their calling application decides how to load it.
@@ -976,8 +983,8 @@ This URL structure matches the worker's `/flows/{waba_id}` route; Meta does not 
 Each `--phone-number-id` selects a registered number for provisioning.
 Supplying those options generates a new WABA key pair before creating the Flow, using the database and encryption settings above.
 Omit `--phone-number-id` to use already-provisioned encryption keys.
-Set the CLI's `ENCRYPTION_KEY` to the same value as the deployed worker's before running the command.
-Key provisioning requires working database credentials and write access to the worker's database.
+Set the CLI's and listener's `ENCRYPTION_KEY` to the same existing value as the deployed worker's before running the command.
+Key provisioning uses the project's shared database credentials, which must allow the key upsert.
 When `--phone-number-id` is supplied, a preflight verifies that `ENCRYPTION_KEY` is set, opens a database connection with a 10-second timeout, and uses `EXPLAIN` on the existing key upsert to check its SELECT/INSERT/UPDATE permissions without writing data.
 A preflight failure stops the command before key generation or any Meta request.
 This checks connectivity and statement permissions; runtime constraints, row-level policies, or a later connection failure can still prevent persistence.

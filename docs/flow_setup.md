@@ -3,6 +3,8 @@
 Use this guide to provision encryption keys, create a Flow from JSON, publish it, and register it for chatbot use.
 The commands use the `wa_agents.flows` CLI and assume an endpoint-backed Flow.
 Replace the example IDs, filename, and hostname with your deployment's values.
+The project has one database shared by the listener and worker, whether they run separately or as a combined server.
+The provisioning CLI uses the same database connection URL, credentials, and `ENCRYPTION_KEY` as those services.
 
 For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
 For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learned.md).
@@ -13,7 +15,8 @@ For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learne
 - Apply the database schema in [`abc_DDL.sql`](../wa_agents/sql/abc_DDL.sql) and any required migrations for an existing installation.
 - Configure the WABA and its phone numbers in `wa_agents.api_businesses` and `wa_agents.api_phone_numbers`.
 - Set `WA_TOKEN` to a token for the connected Meta app with access to the WABA.
-- For key provisioning, set `ENCRYPTION_KEY` to the same value used by the deployed worker and configure `SUPABASE_DB_CONNECTION_URL_IPv4` or `SUPABASE_DB_CONNECTION_URL_IPv6`.
+- Supply the same existing `ENCRYPTION_KEY` to the listener, worker, and provisioning CLI; this is the shared database-encryption secret, not the Flow RSA key pair.
+- Set `SUPABASE_DB_CONNECTION_URL_IPv4` or `SUPABASE_DB_CONNECTION_URL_IPv6` to the project's shared connection URL in every process.
 - Give the database role the SELECT/INSERT/UPDATE permissions required by the key upsert.
 - Implement the Flow handler and configure the worker's `flow_endpoint_path` and handler registration.
 - Expose the Flow endpoint as a public HTTPS POST route through the gateway or reverse proxy.
@@ -22,6 +25,7 @@ For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learne
 The default endpoint path is `/flows/{waba_id}`.
 It is separate from the application's normal WhatsApp webhook path.
 The endpoint can be configured after draft creation, but it must pass Meta's health check before publication.
+The listener needs `ENCRYPTION_KEY` even though the worker serves that endpoint: the listener encrypts completion data before enqueueing the final Flow reply.
 
 ## 2. Provision the WABA Encryption Key
 
@@ -107,7 +111,9 @@ Use the application's actual Flow key and registered handler key.
 
 Confirm that the business or contact route selects the intended case handler.
 Send a normal WhatsApp message and verify that the chatbot launches the Flow, handles its data exchanges, and receives completion.
-A successful health check verifies the encrypted endpoint; it does not verify the application's launch configuration.
+Finish the Flow and confirm that its session becomes `completed`, the completion message reaches the worker, and the expected follow-up action runs.
+A successful encrypted endpoint health check does not verify the application's launch configuration or the listener's ability to persist completion data.
+The listener's `/healthz` checks database access only and can pass even when its `ENCRYPTION_KEY` is missing.
 
 The CLI does not register drafts or published definitions in `api_flows`.
 Flow lifecycle webhooks are audit events and do not create or update that registration automatically.

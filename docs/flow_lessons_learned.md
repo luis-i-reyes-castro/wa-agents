@@ -7,6 +7,7 @@ For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
 ## Check Database Access Before Provisioning
 
 Outdated database credentials can prevent key persistence even when the Meta credentials are valid.
+Use the same project database connection URL and credentials for the listener, worker, and provisioning CLI.
 The CLI now checks connectivity and the key upsert's SELECT/INSERT/UPDATE permissions before generating keys or making Meta requests when `--phone-number-id` is supplied.
 The check plans the upsert without executing it.
 It does not guarantee that runtime constraints, row-level policies, or a later connection failure will allow the eventual write.
@@ -28,6 +29,20 @@ Omit `--phone-number-id` on a publication-only retry to preserve the key pair.
 Pending endpoint setup exits with status 0 and prints `flow_status: "DRAFT"` plus `publication_pending: true` before the human-readable instructions.
 Check the reported status rather than treating exit status 0 as proof of publication.
 Drafts are not automatically registered in `api_flows`, so database lookup by Flow name is not available for this recovery path.
+
+## Flow Screens Can Work While Completion Fails
+
+Screen exchanges and Meta's encrypted endpoint health check reach the worker.
+The final `interactive.nfm_reply` reaches the listener through the normal messages webhook.
+Before enqueueing it, the listener calls `complete_flow_session()` to mark the session completed and encrypt its completion data.
+
+If the listener lacks `ENCRYPTION_KEY`, it raises `Environment variable 'ENCRYPTION_KEY' was not found` and returns HTTP 500 without enqueueing that completion message.
+The worker cannot execute completion-dependent actions such as statement-PDF delivery.
+Normal messages, Flow screens, and the listener's database-only `/healthz` check can still work.
+
+Inject the worker's existing `ENCRYPTION_KEY` into the listener too, using the same secret value as the provisioning CLI.
+Do not generate a listener-specific key or substitute the Flow RSA private key.
+Verify the full path by finishing a Flow and checking its completed session, queued message, and worker follow-up.
 
 ## Flow Builder Validation
 
@@ -53,7 +68,7 @@ The response format helps identify which layer rejected the request:
 
 - nginx HTML `403`: check the host nginx `location` rules and the installed/enabled configuration; the request may have been rejected before FastAPI.
 - nginx HTML `502`: check container status, the published port, and the nginx upstream; nginx could not obtain a valid backend response.
-- Plain-text `404 Unknown WABA`: the request reached the Flow service, but the WABA key record was not available; check `api_flow_encryption_keys` and the worker's database configuration.
+- Plain-text `404 Unknown WABA`: the request reached the Flow service, but the WABA key record was not available; check `api_flow_encryption_keys` in the shared project database and confirm that all processes use the same connection URL and credentials.
 - Plain-text decryption error: check that Meta's public key matches the stored private key and that the request envelope is valid; if the key pair is mismatched, reprovision it and retry the health check.
 - Encrypted HTTP `200`: the endpoint decrypted and processed the request; confirm the recorded result in `api_flow_data_exchanges`.
 
