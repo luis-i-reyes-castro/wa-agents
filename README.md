@@ -1067,6 +1067,8 @@ Meta enforces the picker file-count and size limits; these helpers verify transp
 
 ## Embedded Signup persistence
 
+See the [Embedded Signup integration guide](docs/embedded_signup.md) for the application/package boundary, Graph helpers, phone selection, synchronization, and webhook ingestion.
+
 `wa_agents.supabase` provides connection-taking `async_*` functions for Embedded Signup sessions, WABA credentials, phone metadata, app-data sync requests, operator reads, and handler-route assignment.
 They execute packaged SQL using the supplied `Async_DB_Connection` and leave commit/rollback to the caller, allowing applications to combine WhatsApp writes with their own schema writes atomically.
 `async_upsert_waba()` and `async_get_waba_token()` require an explicit `secret_key`; applications retain responsibility for loading that secret.

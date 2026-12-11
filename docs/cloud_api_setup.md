@@ -12,10 +12,10 @@ The `subscribe_to_waba()` and `async_subscribe_to_waba()` helpers in [`io_functi
 They do not register the phone number.
 For the Cloud API setup covered here, perform the `/register` call in section 3.
 
-**SOFIA's Coexistence implementation calls `POST /<WABA_ID>/subscribed_apps` and does not call `POST /<PHONE_NUMBER_ID>/register`.**
-After Embedded Signup, it subscribes the app to the WABA, discovers eligible phones, and requests contact/history synchronization.
-This describes our application's calls, not any registration Meta may perform internally during Embedded Signup.
-See the SOFIA [Embedded Signup process](../../sofia-server/backend/docs/whatsapp_embedded_signup_process.md) for the surrounding Coexistence workflow.
+**The package's Coexistence helpers call `POST /<WABA_ID>/subscribed_apps` and do not call `POST /<PHONE_NUMBER_ID>/register`.**
+The application uses those helpers to subscribe the app to the WABA, discover eligible phones, and request contact/history synchronization.
+This describes package calls, not any registration Meta may perform internally during Embedded Signup.
+See the public [Embedded Signup integration guide](embedded_signup.md) for the surrounding Coexistence workflow.
 
 ## 1. Setup Credentials File
 
