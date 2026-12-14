@@ -1,4 +1,4 @@
--- Close open cases for matching WhatsApp contacts without deleting any data.
+-- Close open cases and optionally Flow sessions for matching WhatsApp contacts.
 --
 -- Replace the contact placeholder and set BUSINESS_DISPLAY_PHONE_NUMBER to one
 -- business display phone number or `all` before running this script manually in
@@ -7,19 +7,25 @@
 -- Only open case manifests are changed: is_open becomes FALSE and updated_at
 -- is refreshed. Open case-handler notifications for those cases are marked
 -- resolved, with no inbound reply attached. Case history, messages, contexts,
--- profiles, routes, leases, and Flow sessions are preserved. Already closed
+-- profiles, routes, and leases are preserved. Already closed
 -- cases and their resolved notifications are left unchanged.
+-- v_close_flow_sessions defaults to TRUE: all created, sent, and active Flow
+-- sessions for matching contacts become superseded, including sessions belonging
+-- to already closed cases. This unblocks new messages without recording a false
+-- completion. Set FALSE to preserve Flow sessions. No data is deleted.
 -- Run while case-handler processing for the contact is idle so an in-flight
 -- handler cannot overwrite the manual closure.
 
 DO $$
 DECLARE
-  v_business_display_phone_number public.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
-  v_contact_identifier            public.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
+  v_business_display_phone_number wa_agents.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
+  v_contact_identifier            wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
+  v_close_flow_sessions           BOOLEAN := TRUE;
   v_contacts                      BIGINT[];
   v_matching_contacts             BIGINT;
   v_closed_cases                  BIGINT;
   v_resolved_notifications        BIGINT;
+  v_closed_flow_sessions          BIGINT := 0;
 BEGIN
   IF
     ( v_business_display_phone_number = '<BUSINESS_DISPLAY_PHONE_NUMBER>' ) OR
@@ -89,9 +95,22 @@ BEGIN
     ( contact = ANY(v_contacts) ) AND is_open;
 
   GET DIAGNOSTICS v_closed_cases = ROW_COUNT;
+
+  IF v_close_flow_sessions THEN
+    UPDATE wa_agents.api_flow_sessions
+    SET
+      updated_at     = now(),
+      session_status = 'superseded'
+    WHERE
+      ( contact        = ANY(v_contacts)                       ) AND
+      ( session_status IN ( 'created', 'sent', 'active' ) );
+
+    GET DIAGNOSTICS v_closed_flow_sessions = ROW_COUNT;
+  END IF;
+
   RAISE NOTICE
-    'Closed % open case(s) and resolved % notification(s) for % matching contact(s)',
-    v_closed_cases, v_resolved_notifications, v_matching_contacts;
+    'Closed % case(s), resolved % notification(s), superseded % Flow session(s) for % contact(s)',
+    v_closed_cases, v_resolved_notifications, v_closed_flow_sessions, v_matching_contacts;
 
 END;
 $$;
