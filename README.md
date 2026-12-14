@@ -948,69 +948,65 @@ Apply `wa_agents/sql/abc_DDL.sql` before provisioning.
 The schema stores:
 
 - one RSA key pair per WABA, with the private key encrypted by `ENCRYPTION_KEY`;
-- manually registered Flow definitions;
+- Flow definitions registered by the setup CLI or storage API;
 - expiring, single-user launch sessions and encrypted application state;
 - encrypted endpoint request/response audits with idempotent retry replay; and
 - Meta Flow lifecycle, health, and error webhook events.
 
-Generate a key pair, persist it, upload its public key to every phone number in the WABA, and verify Meta's `VALID` signature status with:
+First, provision keys and create and register a draft:
 ```bash
 python -m wa_agents.flows \
-  --waba-id 123456789 \
-  --phone-number-id 111111111 \
-  --phone-number-id 222222222
-```
-
-This command uses `ENCRYPTION_KEY`, `WA_TOKEN`, and the configured Supabase connection URL.
-Subscribe the Meta app to both the `messages` and `flows` webhook fields.
-
-Provision the keys for a new endpoint-backed Flow, create its draft, and publish it in one command:
-```bash
-python -m wa_agents.flows \
-  --waba-id 123456789 \
-  --phone-number-id 111111111 \
-  --phone-number-id 222222222 \
+  --create-draft \
+  --display-phone-number 593000000000 \
   --flow-json path/to/flow.json \
+  --flow-key customer-support \
+  --handler-key support-handler \
   --flow-name customer_support_v2 \
   --flow-category CUSTOMER_SUPPORT \
-  --endpoint-base-uri https://whatsapp.example.com/flows
+  --endpoint-base-uri https://whatsapp.example.com
 ```
 
-`--flow-name` defaults to the filename without its extension, and `--flow-category` defaults to `OTHER`; repeat the category option to supply multiple categories.
+The CLI resolves the active business registration's WABA and Meta phone ID from its display phone number.
+This command uses `ENCRYPTION_KEY`, `WA_TOKEN`, and the shared database connection URL.
+Subscribe the Meta app to both the `messages` and `flows` webhook fields.
+
+`--flow-name` defaults to the filename without its extension, and `--flow-category` defaults to `CUSTOMER_SUPPORT`; repeat the category option to supply multiple categories.
+`--flow-key` and `--handler-key` are required for `--create-draft`; `--publish` reuses their saved values.
 `--endpoint-base-uri` is required when the JSON declares `data_api_version`; omit it for a Flow without a data endpoint.
-Supply the base URL without the WABA ID; the command removes trailing slashes and appends `/<WABA_ID>` using `--waba-id`.
+Supply only the public hostname or HTTPS origin, without a path; the command appends `/flows/<WABA_ID>` using the resolved WABA.
+A bare hostname is treated as HTTPS; a trailing slash is accepted.
 This URL structure matches the worker's `/flows/{waba_id}` route; Meta does not require the WABA ID in the endpoint URL.
-Each `--phone-number-id` selects a registered number for provisioning.
-Supplying those options generates a new WABA key pair before creating the Flow, using the database and encryption settings above.
-Omit `--phone-number-id` to use already-provisioned encryption keys.
+`--create-draft` generates a new WABA key pair and uploads the public key for the selected number before creating the Flow.
+Draft creation stops before endpoint health checks or publication and prints the next command.
+Use `--publish` after endpoint setup to preserve the key and draft.
 Set the CLI's and listener's `ENCRYPTION_KEY` to the same existing value as the deployed worker's before running the command.
 Key provisioning uses the project's shared database credentials, which must allow the key upsert.
-When `--phone-number-id` is supplied, a preflight verifies that `ENCRYPTION_KEY` is set, opens a database connection with a 10-second timeout, and uses `EXPLAIN` on the existing key upsert to check its SELECT/INSERT/UPDATE permissions without writing data.
+With `--create-draft`, a preflight verifies that `ENCRYPTION_KEY` is set, opens a database connection with a 10-second timeout, and uses `EXPLAIN` on the existing key upsert to check its SELECT/INSERT/UPDATE permissions without writing data.
 A preflight failure stops the command before key generation or any Meta request.
 This checks connectivity and statement permissions; runtime constraints, row-level policies, or a later connection failure can still prevent persistence.
-Local file checks run before provisioning; Meta validates the Flow definition before the script attempts publication.
-For endpoint-backed Flows, the CLI provisions any requested keys and creates the draft before checking whether the public POST route responds.
-Meta still runs its encrypted endpoint health check at publication.
-The command prints the complete endpoint URI on stderr before creating the draft, followed by the draft ID.
-The published ID, status, and complete endpoint URI (when supplied) are returned as JSON on stdout.
-If the endpoint is unreachable or Meta rejects its endpoint health check, the CLI keeps the draft and provisioned keys and explains that endpoint implementation/configuration is the remaining setup step.
-It prints JSON with the draft ID, endpoint URI, `flow_status = "DRAFT"`, and `publication_pending = true`, followed by setup instructions on stdout, and exits with status 0.
-Implement the endpoint, allow public HTTPS POST requests through the gateway to the worker, and verify that the worker can decrypt and answer Meta's health check using the provisioned key.
-Then open **WhatsApp Manager → Flows → Your flow → Health check (GOOD) → Publish**.
-Do not recreate the draft or provision another key pair just to retry publication.
-Other publication errors still report Meta's available blockers without being labeled as endpoint-setup failures.
-Alternatively, after configuring the endpoint, retry publication of the existing draft with:
+Local file checks run before provisioning; Meta validates the draft definition during creation.
+The CLI registers the draft in the shared database and returns JSON with `flow_id`, `flow_status = "DRAFT"`, `publication_pending = true`, and the endpoint URI when supplied.
+It prints endpoint setup instructions on stderr and returns without probing the endpoint or requesting publication.
+Exempt the printed Flow endpoint from incoming payload filters so Meta's encrypted POST requests reach the worker.
+Ensure the worker can decrypt and answer Meta's endpoint health check using the provisioned key.
+Then check and publish the registered draft:
 ```bash
-python -m wa_agents.flows --waba-id 123456789 --flow-id 333333333
+python -m wa_agents.flows \
+  --publish \
+  --display-phone-number 593000000000 \
+  --flow-name customer_support_v2
 ```
 
-You can include `--phone-number-id` on the retry if the WABA still needs key provisioning.
-The ID-based retry checks endpoint reachability and lets Meta validate encrypted endpoint health during publication; it does not need a database connection unless key provisioning is requested.
-New drafts are not automatically registered in `api_flows`, so a database lookup by Flow name is not available for this recovery path.
+`--publish` resolves the active Flow by name within the selected WABA; a missing or ambiguous registration stops before Meta requests.
+Flow names are not unique in the database, so use a distinct name within each WABA.
+The publication command checks endpoint reachability and lets Meta validate encrypted endpoint health during publication; the shared database connection is required to upsert registration.
+Successful publication updates the registration to `PUBLISHED`.
+If endpoint checks or publication fail, the `DRAFT` registration remains; fix the reported issue and rerun `--publish`.
+An unavailable endpoint or failed endpoint health check reports `publication_pending = true` and setup instructions with exit status 0; inspect the reported status rather than assuming success.
+An already-published registered Flow is synchronized with its current metadata without republishing it or rotating its keys.
 Use a token for the connected Meta app.
 Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) enforces the remaining publication checks.
-After publication, register its ID and handler with `AsyncSupabaseStorage.upsert_flow()` (or the synchronous equivalent).
-Publication does not create or update the application's `api_flows` registration.
+If publication is completed in WhatsApp Manager, rerun the `--publish` command to synchronize the application's saved status.
 
 Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
 Decrypted endpoint payloads, application state, and responses are encrypted at rest.

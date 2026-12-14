@@ -31,7 +31,11 @@ from typing import (
 )
 from uuid import UUID
 
-from psycopg import Error as PsycopgError
+from psycopg import (
+    AsyncConnection,
+    Error as PsycopgError,
+    connect,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -209,6 +213,7 @@ SQL_CREATE_SIGNUP_SESSION          = _load_sql("create_signup_session.sql")
 SQL_FAIL_APP_DATA_SYNC             = _load_sql("fail_app_data_sync.sql")
 SQL_GET_SIGNUP_SESSION             = _load_sql("get_signup_session.sql")
 SQL_GET_WA_OPERATOR                = _load_sql("get_wa_operator.sql")
+SQL_GET_WA_OPERATOR_BY_DISPLAY     = _load_sql("get_wa_operator_by_display.sql")
 SQL_GET_WABA_TOKEN                 = _load_sql("get_waba_token.sql")
 SQL_LIST_WA_OPERATORS              = _load_sql("list_wa_operators.sql")
 SQL_LIST_WABAS                     = _load_sql("list_wabas.sql")
@@ -235,6 +240,7 @@ SQL_GET_CASE_MANIFEST               = _load_sql("get_case_manifest.sql")
 SQL_GET_CASE_MESSAGE_IDS            = _load_sql("get_case_message_ids.sql")
 SQL_GET_CONTACT                     = _load_sql("get_contact.sql")
 SQL_GET_ACTIVE_FLOW                 = _load_sql("get_active_flow.sql")
+SQL_GET_ACTIVE_FLOWS_BY_NAME        = _load_sql("get_active_flows_by_name.sql")
 SQL_GET_BLOCKING_FLOW_SESSION       = _load_sql("get_blocking_flow_session.sql")
 SQL_GET_FLOW_EXCHANGE               = _load_sql("get_flow_exchange.sql")
 SQL_GET_FLOW_SESSION                = _load_sql("get_flow_session.sql")
@@ -783,6 +789,18 @@ class SyncSupabaseStorage :
             { "business" : business },
         )
     
+    def get_wa_operator_by_display(
+        self,
+        display_phone_number : str,
+    ) -> dict[ str, Any] | None :
+        """
+        Return the active operator, or None when the display number has no active registration.
+        """
+        return self._fetch_one(
+            SQL_GET_WA_OPERATOR_BY_DISPLAY,
+            { "display_phone_number" : display_phone_number },
+        )
+    
     def get_business_token( self, phone_number_id : str) -> str | None :
         """
         Resolve the sending number's ES token, or None for a non-ES number.
@@ -1227,6 +1245,29 @@ class SyncSupabaseStorage :
     # -------------------------------------------------------------------------------------
     # WHATSAPP FLOWS
     
+    def check_flow_waba_provisioning(
+        self,
+        waba_id : str,
+    ) -> None :
+        """
+        Check key-upsert permissions and encryption configuration without writing a key.
+        """
+        params = {
+            "waba_id"                : waba_id,
+            "public_key"             : "preflight",
+            "public_key_fingerprint" : "0" * 64,
+            "private_key"            : "preflight",
+            "secret_key"             : get_encryption_key(),
+        }
+        with connect(
+            conninfo        = self.database_url,
+            connect_timeout = 10,
+            options         = "-c statement_timeout=10000",
+        ) as connection :
+            connection.execute( "EXPLAIN " + SQL_UPSERT_FLOW_WABA, params)
+        
+        return
+    
     def upsert_flow_waba(
         self,
         waba_id                : str,
@@ -1281,6 +1322,19 @@ class SyncSupabaseStorage :
         return self._fetch_one(
             SQL_GET_ACTIVE_FLOW,
             { "waba_id" : waba_id, "flow_key" : flow_key },
+        )
+    
+    def get_active_flows_by_name(
+        self,
+        waba_id   : str,
+        flow_name : str,
+    ) -> list[dict[ str, Any]] :
+        """
+        Return active matches within a WABA; names may be ambiguous.
+        """
+        return self._fetch_all(
+            SQL_GET_ACTIVE_FLOWS_BY_NAME,
+            { "waba_id" : waba_id, "flow_name" : flow_name },
         )
     
     def get_blocking_flow_session(
@@ -1887,6 +1941,18 @@ class AsyncSupabaseStorage :
             { "business" : business },
         )
     
+    async def get_wa_operator_by_display(
+        self,
+        display_phone_number : str,
+    ) -> dict[ str, Any] | None :
+        """
+        Return the active operator, or None when the display number has no active registration.
+        """
+        return await self._fetch_one(
+            SQL_GET_WA_OPERATOR_BY_DISPLAY,
+            { "display_phone_number" : display_phone_number },
+        )
+    
     async def get_business_token( self, phone_number_id : str) -> str | None :
         """
         Resolve the sending number's ES token, or None for a non-ES number.
@@ -2334,6 +2400,29 @@ class AsyncSupabaseStorage :
     # -------------------------------------------------------------------------------------
     # WHATSAPP FLOWS
     
+    async def check_flow_waba_provisioning(
+        self,
+        waba_id : str,
+    ) -> None :
+        """
+        Check key-upsert permissions and encryption configuration without writing a key.
+        """
+        params = {
+            "waba_id"                : waba_id,
+            "public_key"             : "preflight",
+            "public_key_fingerprint" : "0" * 64,
+            "private_key"            : "preflight",
+            "secret_key"             : get_encryption_key(),
+        }
+        async with await AsyncConnection.connect(
+            conninfo        = self.database_url,
+            connect_timeout = 10,
+            options         = "-c statement_timeout=10000",
+        ) as connection :
+            await connection.execute( "EXPLAIN " + SQL_UPSERT_FLOW_WABA, params)
+        
+        return
+    
     async def upsert_flow_waba(
         self,
         waba_id                : str,
@@ -2389,6 +2478,19 @@ class AsyncSupabaseStorage :
         return await self._fetch_one(
             SQL_GET_ACTIVE_FLOW,
             { "waba_id" : waba_id, "flow_key" : flow_key },
+        )
+    
+    async def get_active_flows_by_name(
+        self,
+        waba_id   : str,
+        flow_name : str,
+    ) -> list[dict[ str, Any]] :
+        """
+        Return active matches within a WABA; names may be ambiguous.
+        """
+        return await self._fetch_all(
+            SQL_GET_ACTIVE_FLOWS_BY_NAME,
+            { "waba_id" : waba_id, "flow_name" : flow_name },
         )
     
     async def get_blocking_flow_session(

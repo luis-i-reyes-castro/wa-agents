@@ -8,7 +8,7 @@ For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
 
 Outdated database credentials can prevent key persistence even when the Meta credentials are valid.
 Use the same project database connection URL and credentials for the listener, worker, and provisioning CLI.
-The CLI now checks connectivity and the key upsert's SELECT/INSERT/UPDATE permissions before generating keys or making Meta requests when `--phone-number-id` is supplied.
+The CLI now checks connectivity and the key upsert's SELECT/INSERT/UPDATE permissions before generating keys or making Meta requests with `--create-draft`.
 The check plans the upsert without executing it.
 It does not guarantee that runtime constraints, row-level policies, or a later connection failure will allow the eventual write.
 
@@ -18,17 +18,22 @@ The CLI no longer requires PGPy or standard-imghdr.
 
 ## Keep the Draft When Endpoint Setup Is Incomplete
 
-Draft creation and key provisioning can succeed before the public Flow route is ready.
+`--create-draft` deliberately stops after key provisioning, draft creation, and database registration.
+It prints the full `/flows/{waba_id}` endpoint and asks you to exempt that route from incoming payload filters before running `--publish`.
+Supply only the hostname or HTTPS origin through `--endpoint-base-uri`; the CLI appends the path.
 A blocked gateway route or failed encrypted health check should lead to endpoint configuration and publication of the existing draft.
 It does not require another draft or another key pair.
 
 Use the endpoint URI and draft ID printed by the CLI.
-After configuring the endpoint, use **WhatsApp Manager → Flows → Your flow → Health check (GOOD) → Publish**, or retry with `--waba-id` and `--flow-id`.
-Omit `--phone-number-id` on a publication-only retry to preserve the key pair.
+After configuring the endpoint, use **WhatsApp Manager → Flows → Your flow → Health check (GOOD) → Publish**, or retry with `--publish`, `--display-phone-number`, and `--flow-name`.
+`--publish` preserves the key pair and reuses the active registration's Flow ID and routing metadata.
+The name lookup is scoped to the selected phone's WABA and rejects missing or ambiguous matches.
 
-Pending endpoint setup exits with status 0 and prints `flow_status: "DRAFT"` plus `publication_pending: true` before the human-readable instructions.
+Draft creation exits with status 0 and prints `flow_status: "DRAFT"` plus `publication_pending: true` on stdout, with next-step instructions on stderr.
+If `--publish` encounters an unavailable endpoint or failed endpoint health check, it also exits with status 0 and reports the pending status followed by setup instructions on stdout.
 Check the reported status rather than treating exit status 0 as proof of publication.
-Drafts are not automatically registered in `api_flows`, so database lookup by Flow name is not available for this recovery path.
+The CLI registers drafts in `api_flows` before endpoint checks and publication, then updates their status after confirmed publication.
+If publication happens in WhatsApp Manager, rerun the `--publish` command to synchronize the application's registration.
 
 ## Flow Screens Can Work While Completion Fails
 

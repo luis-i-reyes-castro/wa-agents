@@ -11,6 +11,7 @@ import hmac
 import inspect
 import json
 import logging
+import shlex
 import sys
 import time
 
@@ -27,6 +28,7 @@ from typing import (
     Any,
     Literal,
 )
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -47,10 +49,7 @@ from cryptography.hazmat.primitives.ciphers import (
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import status
 from fastapi.responses import PlainTextResponse
-from psycopg import (
-    Error as PsycopgError,
-    connect,
-)
+from psycopg import Error as PsycopgError
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -77,11 +76,8 @@ from .io_models import (
     WhatsApp_OB_FlowResponse,
 )
 from .supabase import (
-    SQL_UPSERT_FLOW_WABA,
     AsyncSupabaseStorage,
     SyncSupabaseStorage,
-    get_database_url,
-    get_encryption_key,
 )
 
 
@@ -626,56 +622,99 @@ def provision_flow_waba(
 
 def main() -> None :
     """
-    Provision a WABA key pair and/or publish a new or existing Flow
+    Create and register a Flow draft, or check and publish a registered Flow
     """
     
     parser = argparse.ArgumentParser(
-        description = "Provision a WhatsApp Flows key and/or publish a Flow",
+        description = "Create a WhatsApp Flow draft or publish it by name",
     )
-    parser.add_argument( "--waba-id", required = True)
+    mode = parser.add_mutually_exclusive_group(required = True)
+    mode.add_argument(
+        "--create-draft",
+        action = "store_true",
+        help   = "Provision keys and register a draft; stop before endpoint checks",
+    )
+    mode.add_argument(
+        "--publish",
+        action = "store_true",
+        help   = "Check and publish a registered Flow by name without rotating keys",
+    )
     parser.add_argument(
-        "--phone-number-id",
-        action   = "append",
-        dest     = "phone_number_ids",
-        help     = "Provision a new key pair for these numbers; repeat for each number",
+        "--display-phone-number",
+        required = True,
+        help     = "Active business display phone number, including country code",
     )
-    flow_source = parser.add_mutually_exclusive_group()
-    flow_source.add_argument(
+    parser.add_argument(
         "--flow-json",
         type = Path,
-        help = "Flow JSON file to create as a new draft and then publish",
+        help = "New Flow JSON file",
     )
-    flow_source.add_argument(
-        "--flow-id",
-        help = "Publish an existing draft belonging to this WABA",
+    parser.add_argument(
+        "--flow-key",
+        help = "Application Flow key used by the handler",
     )
-    parser.add_argument( "--flow-name", help = "Defaults to the JSON filename stem")
+    parser.add_argument(
+        "--handler-key",
+        help = "Registered application handler key",
+    )
+    parser.add_argument(
+        "--flow-name",
+        help = "Required for publication; defaults to the JSON filename stem for a draft",
+    )
     parser.add_argument(
         "--flow-category",
-        action = "append",
-        help   = "Meta Flow category; repeat for multiple categories (default: OTHER)",
+        action  = "append",
+        help    = (
+            "Meta Flow category (default: CUSTOMER_SUPPORT); "
+            "repeat for multiple categories"
+        ),
     )
     parser.add_argument(
         "--endpoint-base-uri",
-        help = "Public endpoint base URL without the WABA ID, e.g. https://host/flows",
+        help = "Public hostname or HTTPS origin; /flows/<WABA_ID> is appended",
     )
     args = parser.parse_args()
     
-    if not (
-        ( args.phone_number_ids ) or
-        ( args.flow_json        ) or
-        ( args.flow_id          )
-    ) :
-        parser.error(f"In {here()}: Provide --phone-number-id, --flow-json, or --flow-id")
-    if (
-        ( not args.flow_json ) and
-        (
-            ( args.flow_name         ) or
-            ( args.flow_category     ) or
-            ( args.endpoint_base_uri )
-        )
-    ) :
-        parser.error(f"In {here()}: Flow metadata options require --flow-json")
+    if args.create_draft :
+        if not all([ args.flow_json, args.flow_key, args.handler_key ]) :
+            parser.error(
+                f"In {here()}: --create-draft requires --flow-json, --flow-key, "
+                "and --handler-key"
+            )
+    else :
+        if not args.flow_name :
+            parser.error(f"In {here()}: --publish requires --flow-name")
+        if any([
+            args.flow_json,
+            args.flow_key,
+            args.handler_key,
+            args.flow_category,
+            args.endpoint_base_uri,
+        ]) :
+            parser.error(f"In {here()}: --publish reuses the registered Flow's metadata")
+    
+    endpoint_base_uri = None
+    if args.endpoint_base_uri :
+        endpoint_base_uri = args.endpoint_base_uri
+        if "://" not in endpoint_base_uri :
+            endpoint_base_uri = f"https://{endpoint_base_uri}"
+        try :
+            origin = urlsplit(endpoint_base_uri)
+            if (
+                ( origin.scheme != "https"       ) or
+                ( not origin.hostname            ) or
+                ( origin.username is not None    ) or
+                ( origin.password is not None    ) or
+                ( origin.port == 0               ) or
+                ( any(char.isspace() for char in endpoint_base_uri) ) or
+                ( origin.path not in { "", "/" } ) or
+                ( origin.query                   ) or
+                ( origin.fragment                )
+            ) :
+                raise ValueError("Expected an HTTPS hostname without a path")
+        except ValueError as ex :
+            parser.error(f"In {here()}: Invalid --endpoint-base-uri: {ex}")
+        endpoint_base_uri = endpoint_base_uri.rstrip("/")
     
     if args.flow_json :
         try :
@@ -692,95 +731,104 @@ def main() -> None :
         ) :
             parser.error(f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri")
     
-    if args.phone_number_ids :
-        try :
-            secret_key = get_encryption_key()
-            with connect(
-                get_database_url(),
-                connect_timeout = 10,
-                options         = "-c statement_timeout=10000",
-            ) as connection :
-                # Plan the real upsert to check permissions without writing a key.
-                connection.execute(
-                    "EXPLAIN " + SQL_UPSERT_FLOW_WABA,
-                    {
-                        "waba_id"                : args.waba_id,
-                        "public_key"             : "preflight",
-                        "public_key_fingerprint" : "0" * 64,
-                        "private_key"            : "preflight",
-                        "secret_key"             : secret_key,
-                    },
+    registered = None
+    try :
+        storage = SyncSupabaseStorage()
+        operator = storage.get_wa_operator_by_display(args.display_phone_number)
+        if operator is None :
+            parser.error(f"In {here()}: No active business phone registration found")
+        waba_id         = operator["waba_id"]
+        phone_number_id = operator["phone_number_id"]
+        
+        if args.publish :
+            matches = storage.get_active_flows_by_name( waba_id, args.flow_name)
+            if len(matches) != 1 :
+                parser.error(
+                    f"In {here()}: Expected one active Flow registration with this "
+                    f"name in the selected WABA, found {len(matches)}"
                 )
-        except ( PsycopgError, RuntimeError) as ex :
-            raise SystemExit(
-                f"In {here()}: Database preflight failed ({type(ex).__name__}). "
-                "Check the database connection settings, ENCRYPTION_KEY, and "
-                "SELECT/INSERT/UPDATE permissions for Flow key provisioning. "
-                "No keys were provisioned and no Flow was created or published."
-            ) from ex
+            registered = matches[0]
+        else :
+            if storage.get_active_flow( waba_id, args.flow_key) :
+                parser.error(
+                    f"In {here()}: An active Flow already uses this --flow-key in "
+                    "the selected WABA. Use --publish for the existing Flow; "
+                    "no keys were provisioned and no draft was created."
+                )
+            storage.check_flow_waba_provisioning(waba_id)
     
-    flow_id      = args.flow_id
-    flow_name    = args.flow_name or ( args.flow_json.stem if args.flow_json else flow_id )
-    endpoint_uri = None
-    result       = { "waba_id" : args.waba_id }
+    except ( PsycopgError, RuntimeError) as ex :
+        raise SystemExit(
+            f"In {here()}: Database preflight failed ({type(ex).__name__}). "
+            "Check the database connection, lookup permissions, and, for setup, "
+            "ENCRYPTION_KEY and SELECT/INSERT/UPDATE permissions for key provisioning. "
+            "No keys were provisioned and no Flow was created or published."
+        ) from ex
     
-    if args.flow_id :
+    flow_id           = registered["flow_id"] if registered else None
+    flow_name         = args.flow_name or (
+        args.flow_json.stem if args.flow_json else flow_id
+    )
+    flow_status       = "DRAFT"
+    endpoint_uri      = None
+    validation_errors = []
+    flow_json_version = (
+        definition.get( "version", "7.1") if args.flow_json else "7.1"
+    )
+    data_api_version  = (
+        definition.get( "data_api_version", "3.0") if args.flow_json else "3.0"
+    )
+    flow_key          = registered["flow_key"] if registered else args.flow_key
+    handler_key       = registered["handler_key"] if registered else args.handler_key
+    result            = { "waba_id" : waba_id }
+    
+    if args.publish :
         response = httpx.get(
             f"{META_GRAPH_API_URL}/{flow_id}",
             headers = write_headers( content_type = False),
             params  = {
                 "fields" : (
                     "name,status,validation_errors,"
-                    "endpoint_uri,whatsapp_business_account"
+                    "endpoint_uri,whatsapp_business_account,json_version,data_api_version"
                 ),
             },
             timeout = 30,
         )
         
         draft = parse_graph_response(response)
-        if ( draft.get("whatsapp_business_account") or {} ).get("id") != args.waba_id :
+        if ( draft.get("whatsapp_business_account") or {} ).get("id") != waba_id :
             parser.error(
-                f"In {here()}: Flow {flow_id} does not belong to WABA {args.waba_id}"
+                f"In {here()}: Flow {flow_id} does not belong to WABA {waba_id}"
             )
         
         endpoint_uri = draft.get("endpoint_uri")
-        flow_name    = draft.get("name") or flow_id
+        flow_name    = draft.get("name") or args.flow_name
         if endpoint_uri :
             result["endpoint_uri"] = endpoint_uri
         
         flow_status = draft.get("status")
-        if flow_status == "PUBLISHED" :
-            result.update( flow_id = flow_id, flow_status = flow_status)
-            print(json.dumps( result, indent = 2))
-            return
+        if flow_status not in { "DRAFT", "PUBLISHED" } :
+            parser.error(f"In {here()}: Flow {flow_id} is neither draft nor published")
         
-        if flow_status != "DRAFT" :
-            parser.error(f"In {here()}: Flow {flow_id} is not a draft")
-        
-        if draft.get("validation_errors") :
-            parser.error(
-                f"In {here()}: Flow {flow_id} has validation errors: "
-                f"{json.dumps(draft['validation_errors'])}"
-            
-            )
-    elif args.endpoint_base_uri :
-        endpoint_uri = f"{args.endpoint_base_uri.rstrip('/')}/{args.waba_id}"
+        flow_json_version = draft.get("json_version")      or "7.1"
+        data_api_version  = draft.get("data_api_version")  or "3.0"
+        validation_errors = draft.get("validation_errors") or []
+    
+    elif endpoint_base_uri :
+        endpoint_uri = f"{endpoint_base_uri}/flows/{waba_id}"
         result["endpoint_uri"] = endpoint_uri
     
     if endpoint_uri :
         print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
     
-    if args.phone_number_ids :
-        result.update(provision_flow_waba(
-            args.waba_id,
-            args.phone_number_ids,
-        ))
+    if args.create_draft :
+        result.update( provision_flow_waba( waba_id, [ phone_number_id ]) )
     
     if args.flow_json :
         headers = write_headers()
         payload = {
             "name"       : flow_name,
-            "categories" : args.flow_category or [ "OTHER" ],
+            "categories" : args.flow_category or [ "CUSTOMER_SUPPORT" ],
             "flow_json"  : flow_json,
             "publish"    : False,
         }
@@ -788,7 +836,7 @@ def main() -> None :
             payload["endpoint_uri"] = endpoint_uri
         
         response = httpx.post(
-            url     = f"{META_GRAPH_API_URL}/{args.waba_id}/flows",
+            url     = f"{META_GRAPH_API_URL}/{waba_id}/flows",
             headers = headers,
             json    = payload,
             timeout = 30,
@@ -800,15 +848,66 @@ def main() -> None :
         
         print( f"Created draft Flow {flow_id}", file = sys.stderr)
         
-        if (
-            ( created.get("success") is False ) or
-            ( created.get("validation_errors") )
-        ) :
+        validation_errors = created.get("validation_errors") or []
+        if created.get("success") is False :
+            validation_errors = validation_errors or [ "Meta rejected the Flow definition" ]
+        
+    publish_command = shlex.join([
+        "python", "-m", "wa_agents.flows", "--publish",
+        "--display-phone-number", args.display_phone_number,
+        "--flow-name", flow_name,
+    ])
+    
+    if flow_id :
+        registration = {
+            "waba_id"           : waba_id,
+            "flow_key"          : flow_key,
+            "flow_id"           : flow_id,
+            "flow_name"         : flow_name,
+            "handler_key"       : handler_key,
+            "flow_status"       : flow_status,
+            "flow_json_version" : flow_json_version,
+            "data_api_version"  : data_api_version,
+            "endpoint_uri"      : endpoint_uri,
+        }
+        if not storage.upsert_flow(**(registration)) :
             raise RuntimeError(
-                f"In {here()}: Flow {flow_id} was not published: "
-                f"{json.dumps(created)}"
+                f"In {here()}: Flow {flow_id} could not be registered; "
+                "provision this WABA's encryption key first."
             )
         
+        result.update( flow_id = flow_id, flow_status = flow_status)
+        print(
+            f"Registered Flow {flow_id} as {flow_key} ({flow_status})",
+            file = sys.stderr,
+        )
+        
+        if flow_status == "PUBLISHED" :
+            print(json.dumps( result, indent = 2))
+            return
+        if validation_errors :
+            raise RuntimeError(
+                f"In {here()}: Flow {flow_id} is registered but has validation errors: "
+                f"{json.dumps(validation_errors)}"
+            )
+        
+    if args.create_draft :
+        result["publication_pending"] = True
+        print(json.dumps( result, indent = 2))
+        print(
+            f"\nDraft '{flow_name}' is registered. Publication is pending.",
+            file = sys.stderr,
+        )
+        if endpoint_uri :
+            print(
+                f"Before publishing, exempt this endpoint from incoming payload filters "
+                f"so Meta's encrypted POST requests reach the worker:\n  {endpoint_uri}\n"
+                "Ensure the worker can decrypt and answer the endpoint health check.",
+                file = sys.stderr,
+            )
+        print( f"Then run:\n  {publish_command}", file = sys.stderr)
+        return
+    
     endpoint_issue = None
     if endpoint_uri :
         # This checks routing only; Meta checks encrypted endpoint health at publication.
@@ -875,10 +974,16 @@ def main() -> None :
                 endpoint_issue = message
             else :
                 raise SystemExit(
-                    f"{message}\nRetry with "
-                    f"--waba-id {args.waba_id} --flow-id {flow_id}"
+                    f"{message}\nRetry with:\n  {publish_command}"
                 ) from ex
         else :
+            registration["flow_status"] = "PUBLISHED"
+            if not storage.upsert_flow(**(registration)) :
+                raise RuntimeError(
+                    f"In {here()}: Flow {flow_id} was published but its registration "
+                    "could not be updated; use --publish with the same Flow name."
+                )
+            
             result.update({ "flow_id" : flow_id, "flow_status" : "PUBLISHED" })
     
     if endpoint_issue :
@@ -900,7 +1005,7 @@ def main() -> None :
             f"Keep this draft and the existing encryption key; "
             f"neither needs to be created again.\n"
             f"Alternatively, retry publication from the terminal:\n"
-            f"  python -m wa_agents.flows --waba-id {args.waba_id} --flow-id {flow_id}\n\n"
+            f"  {publish_command}\n\n"
             f"Check details: {endpoint_issue}"
         )
         raise SystemExit(0)

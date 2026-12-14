@@ -1,14 +1,20 @@
 import asyncio
 import os
 
+from contextlib import nullcontext
 from datetime import (
     UTC,
     datetime,
+)
+from unittest.mock import (
+    AsyncMock,
+    Mock,
 )
 
 import pytest
 
 from cachetools import LRUCache
+from psycopg.errors import InsufficientPrivilege
 
 
 os.environ.setdefault( "BUCKET_REGION", "test-region")
@@ -719,3 +725,92 @@ def test_sync_and_async_s3_storage_share_media_cache( monkeypatch) -> None :
     content = asyncio.run(AsyncS3BucketStorage().media_read(object_key))
     
     assert content == b"image bytes"
+
+
+@pytest.mark.parametrize( "asynchronous", [ False, True ])
+@pytest.mark.parametrize( "lookup", [ "operator", "flows" ])
+@pytest.mark.parametrize( "found", [ False, True ])
+def test_flow_setup_lookups_preserve_missing_and_multiple_matches(
+    monkeypatch, asynchronous, lookup, found,
+) -> None :
+    
+    storage_class = (
+        supabase.AsyncSupabaseStorage if asynchronous else supabase.SyncSupabaseStorage
+    )
+    storage = storage_class("postgresql://test")
+    if lookup == "operator" :
+        rows = { "waba_id" : "123", "phone_number_id" : "111" } if found else None
+        sql = supabase.SQL_GET_WA_OPERATOR_BY_DISPLAY
+        params = { "display_phone_number" : "593000000000" }
+        fetch_name = "_fetch_one"
+        method = storage.get_wa_operator_by_display
+        args = ( "593000000000", )
+    else :
+        rows = [ { "flow_id" : "456" }, { "flow_id" : "789" } ] if found else []
+        sql = supabase.SQL_GET_ACTIVE_FLOWS_BY_NAME
+        params = { "waba_id" : "123", "flow_name" : "support" }
+        fetch_name = "_fetch_all"
+        method = storage.get_active_flows_by_name
+        args = ( "123", "support" )
+    fetch = AsyncMock(return_value = rows) if asynchronous else Mock(return_value = rows)
+    monkeypatch.setattr( storage, fetch_name, fetch)
+    result = asyncio.run(method(*(args))) if asynchronous else method(*(args))
+    assert result == rows
+    fetch.assert_called_once_with( sql, params)
+    if asynchronous :
+        fetch.assert_awaited_once()
+
+
+@pytest.mark.parametrize( "asynchronous", [ False, True ])
+@pytest.mark.parametrize( "failure", [ None, "missing-key", "permissions" ])
+def test_flow_setup_preflight_plans_without_writing(
+    monkeypatch, asynchronous, failure,
+) -> None :
+    
+    if failure == "missing-key" :
+        monkeypatch.delenv( "ENCRYPTION_KEY", raising = False)
+    else :
+        monkeypatch.setenv( "ENCRYPTION_KEY", "worker-secret")
+    if asynchronous :
+        storage = supabase.AsyncSupabaseStorage("postgresql://test")
+        connection = AsyncMock()
+        connection.__aenter__.return_value = connection
+        connect = AsyncMock(return_value = connection)
+        monkeypatch.setattr( supabase, "AsyncConnection", Mock(connect = connect))
+    else :
+        storage = supabase.SyncSupabaseStorage("postgresql://test")
+        connection = Mock()
+        connect = Mock(return_value = nullcontext(connection))
+        monkeypatch.setattr( supabase, "connect", connect)
+    if failure == "permissions" :
+        connection.execute.side_effect = InsufficientPrivilege("denied")
+    error = {
+        "missing-key" : RuntimeError,
+        "permissions" : InsufficientPrivilege,
+    }.get(failure)
+    with pytest.raises(error) if error else nullcontext() :
+        if asynchronous :
+            asyncio.run(storage.check_flow_waba_provisioning("123"))
+        else :
+            storage.check_flow_waba_provisioning("123")
+    if failure == "missing-key" :
+        connect.assert_not_called()
+        connection.execute.assert_not_called()
+    else :
+        connect.assert_called_once_with(
+            conninfo        = "postgresql://test",
+            connect_timeout = 10,
+            options         = "-c statement_timeout=10000",
+        )
+        connection.execute.assert_called_once_with(
+            "EXPLAIN " + supabase.SQL_UPSERT_FLOW_WABA,
+            {
+                "waba_id"                : "123",
+                "public_key"             : "preflight",
+                "public_key_fingerprint" : "0" * 64,
+                "private_key"            : "preflight",
+                "secret_key"             : "worker-secret",
+            },
+        )
+        if asynchronous :
+            connection.execute.assert_awaited_once()

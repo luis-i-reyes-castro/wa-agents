@@ -1,6 +1,5 @@
 import json
 import sys
-from contextlib import nullcontext
 
 import httpx
 import pytest
@@ -22,14 +21,21 @@ def cli( monkeypatch, tmp_path) :
     monkeypatch.setattr(
         sys,
         "argv",
-        [ "flows", "--waba-id", "123", "--flow-json", str(path) ],
+        [ "flows", "--create-draft", "--display-phone-number", "593000000000",
+          "--flow-json", str(path),
+          "--flow-key", "support", "--handler-key", "test-handler" ],
     )
     monkeypatch.setenv( "WA_TOKEN", "test-token")
-    monkeypatch.setattr(
-        flows, "get_database_url", Mock(return_value = "postgresql://test"),
-    )
-    monkeypatch.setattr( flows, "get_encryption_key", Mock(return_value = "worker-secret"))
-    monkeypatch.setattr( flows, "connect", Mock(return_value = nullcontext(Mock())))
+    storage = Mock()
+    storage.get_active_flow.return_value = None
+    storage.get_wa_operator_by_display.return_value = {
+        "waba_id" : "123", "phone_number_id" : "111",
+    }
+    storage.get_active_flows_by_name.return_value = [
+        { "flow_id" : "456", "flow_key" : "support", "handler_key" : "test-handler" },
+    ]
+    storage.upsert_flow.return_value = { "id" : 1 }
+    monkeypatch.setattr( flows, "SyncSupabaseStorage", Mock(return_value = storage))
     provision = Mock(return_value = { "waba_id" : "123", "provisioned_at" : "now" })
     post      = Mock()
     get       = Mock(return_value = httpx.Response( 200, json = {}))
@@ -40,114 +46,135 @@ def cli( monkeypatch, tmp_path) :
     return path, provision, post
 
 
-def test_cli_creates_and_publishes_without_rotating_key( cli, capsys) -> None :
+def test_cli_creates_and_registers_draft_without_publication( cli, capsys) -> None :
     
     path, provision, post = cli
-    post.side_effect = [
-        httpx.Response( 200, json = { "id" : "456", "validation_errors" : [] }),
-        httpx.Response( 200, json = { "success" : True }),
-    ]
+    post.return_value = httpx.Response(
+        200, json = { "id" : "456", "validation_errors" : [] },
+    )
     flows.main()
     
-    provision.assert_not_called()
-    flows.connect.assert_not_called()
-    create, publish = post.call_args_list
+    provision.assert_called_once_with( "123", [ "111" ])
+    post.assert_called_once()
+    flows.httpx.get.assert_not_called()
+    create = post.call_args
     assert create.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/123/flows"
     assert create.kwargs["headers"]["Authorization"] == "Bearer test-token"
     assert create.kwargs["json"] == {
         "name"       : "support",
-        "categories" : [ "OTHER" ],
+        "categories" : [ "CUSTOMER_SUPPORT" ],
         "flow_json"  : path.read_text(encoding = "utf-8"),
         "publish"    : False,
     }
-    assert publish.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
+    registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
+    assert [ call.kwargs["flow_status"] for call in registrations ] == [
+        "DRAFT",
+    ]
+    assert registrations[0].kwargs == {
+        "waba_id"           : "123",
+        "flow_key"          : "support",
+        "flow_id"           : "456",
+        "flow_name"         : "support",
+        "handler_key"       : "test-handler",
+        "flow_status"       : "DRAFT",
+        "flow_json_version" : "7.1",
+        "data_api_version"  : "3.0",
+        "endpoint_uri"      : None,
+    }
     output = capsys.readouterr()
     assert "456" in output.err
-    assert json.loads(output.out)["flow_status"] == "PUBLISHED"
+    result = json.loads(output.out)
+    assert result["flow_status"] == "DRAFT"
+    assert result["publication_pending"] is True
+    assert "--publish --display-phone-number" in output.err
 
 
-@pytest.mark.parametrize( "trailing_slash", [ "", "/" ])
+@pytest.mark.parametrize( "origin", [ "https://example.com", "https://example.com/",
+                                    "example.com" ])
 def test_cli_combines_provisioning_and_endpoint_flow(
     cli,
     capsys,
-    trailing_slash : str,
+    origin : str,
 ) -> None :
     
     path, provision, post = cli
     path.write_text('{"data_api_version": "3.0", "screens": []}', encoding = "utf-8")
     sys.argv.extend([
-        "--phone-number-id", "111",
-        "--phone-number-id", "222",
-        "--flow-name", "Support v2",
+        "--flow-name", "support_v2",
         "--flow-category", "CUSTOMER_SUPPORT",
         "--flow-category", "CONTACT_US",
-        "--endpoint-base-uri", f"https://example.com/flows{trailing_slash}",
+        "--endpoint-base-uri", origin,
     ])
-    post.side_effect = [
-        httpx.Response( 200, json = { "id" : "456" }),
-        httpx.Response( 400, text = "Invalid JSON"),
-        httpx.Response( 200, json = { "success" : True }),
-    ]
-    flows.main()
-    
-    provision.assert_called_once_with(
-        "123", [ "111", "222" ],
-    )
-    create, probe, _publish = post.call_args_list
-    assert probe.args == ("https://example.com/flows/123",)
-    assert probe.kwargs["content"] == b"{"
-    payload = create.kwargs["json"]
-    assert payload["name"] == "Support v2"
-    assert payload["categories"] == [ "CUSTOMER_SUPPORT", "CONTACT_US" ]
-    assert payload["endpoint_uri"] == "https://example.com/flows/123"
-    output = capsys.readouterr()
-    assert "Flow endpoint URI: https://example.com/flows/123" in output.err
-    result = json.loads(output.out)
-    assert result["provisioned_at"] == "now"
-    assert result["flow_id"] == "456"
-    assert result["endpoint_uri"] == "https://example.com/flows/123"
-
-
-def test_cli_preserves_key_only_command( cli, capsys) -> None :
-    
-    _path, provision, post = cli
-    sys.argv[:] = [ "flows", "--waba-id", "123", "--phone-number-id", "111" ]
+    post.return_value = httpx.Response( 200, json = { "id" : "456" })
+    events = Mock()
+    events.attach_mock( provision, "provision")
+    events.attach_mock( post, "post")
+    events.attach_mock( flows.SyncSupabaseStorage.return_value.upsert_flow, "register")
     flows.main()
     
     provision.assert_called_once_with(
         "123", [ "111" ],
     )
-    post.assert_not_called()
-    assert json.loads(capsys.readouterr().out)["provisioned_at"] == "now"
+    post.assert_called_once()
+    flows.httpx.get.assert_not_called()
+    payload = post.call_args.kwargs["json"]
+    assert payload["name"] == "support_v2"
+    assert payload["categories"] == [ "CUSTOMER_SUPPORT", "CONTACT_US" ]
+    assert payload["endpoint_uri"] == "https://example.com/flows/123"
+    output = capsys.readouterr()
+    assert "Flow endpoint URI: https://example.com/flows/123" in output.err
+    assert "exempt this endpoint from incoming payload filters" in output.err
+    assert "Then run:" in output.err
+    assert (
+        "--publish --display-phone-number 593000000000 --flow-name support_v2"
+        in output.err
+    )
+    result = json.loads(output.out)
+    assert result["provisioned_at"] == "now"
+    assert result["flow_id"] == "456"
+    assert result["endpoint_uri"] == "https://example.com/flows/123"
+    assert [ call[0] for call in events.mock_calls ] == [
+        "provision", "post", "register",
+    ]
 
 
-@pytest.mark.parametrize( "existing_draft", [ False, True ])
+@pytest.mark.parametrize( "retry", [ False, True ])
 @pytest.mark.parametrize( "failure", [ None, "authentication", "permissions", "settings" ])
-def test_cli_database_preflight( cli, failure, existing_draft) -> None :
+def test_cli_database_preflight( cli, failure, retry) -> None :
     
     _path, provision, post = cli
-    if existing_draft :
-        sys.argv[:] = [ "flows", "--waba-id", "123", "--flow-id", "456" ]
+    if retry :
+        sys.argv[:] = [
+            "flows", "--publish", "--display-phone-number", "593000000000",
+            "--flow-name", "support",
+        ]
         flows.httpx.get.return_value = httpx.Response(200, json = {
             "status"                    : "DRAFT",
+            "name"                      : "support",
             "whatsapp_business_account" : { "id" : "123" },
         })
-    sys.argv.extend([ "--phone-number-id", "111" ])
-    connection = Mock()
-    flows.connect.return_value = nullcontext(connection)
+    storage = flows.SyncSupabaseStorage.return_value
     if failure == "authentication" :
-        flows.connect.side_effect = InvalidPassword("denied")
+        storage.get_wa_operator_by_display.side_effect = InvalidPassword("denied")
     elif failure == "permissions" :
-        connection.execute.side_effect = InsufficientPrivilege("denied")
+        storage.get_wa_operator_by_display.side_effect = InsufficientPrivilege("denied")
     elif failure == "settings" :
-        flows.get_encryption_key.side_effect = RuntimeError("Missing encryption key")
+        storage.check_flow_waba_provisioning.side_effect = RuntimeError("Missing key")
     post.side_effect = (
-        [] if existing_draft else [ httpx.Response( 200, json = { "id" : "456" }) ]
+        [] if retry else [ httpx.Response( 200, json = { "id" : "456" }) ]
     ) + [ httpx.Response( 200, json = { "success" : True }) ]
     
-    if failure is None :
+    if (
+        ( failure is None ) or
+        ( retry and failure == "settings" )
+    ) :
         flows.main()
-        provision.assert_called_once_with( "123", [ "111" ])
+        if retry :
+            provision.assert_not_called()
+            storage.check_flow_waba_provisioning.assert_not_called()
+        else :
+            provision.assert_called_once_with( "123", [ "111" ])
+            storage.check_flow_waba_provisioning.assert_called_once_with("123")
     else :
         with pytest.raises( SystemExit, match = "Database preflight failed") :
             flows.main()
@@ -155,27 +182,6 @@ def test_cli_database_preflight( cli, failure, existing_draft) -> None :
         post.assert_not_called()
         flows.httpx.get.assert_not_called()
     
-    if failure == "settings" :
-        flows.connect.assert_not_called()
-    else :
-        flows.connect.assert_called_once_with(
-            "postgresql://test",
-            connect_timeout = 10,
-            options         = "-c statement_timeout=10000",
-        )
-    if failure in { None, "permissions" } :
-        connection.execute.assert_called_once_with(
-            "EXPLAIN " + flows.SQL_UPSERT_FLOW_WABA,
-            {
-                "waba_id"                : "123",
-                "public_key"             : "preflight",
-                "public_key_fingerprint" : "0" * 64,
-                "private_key"            : "preflight",
-                "secret_key"             : "worker-secret",
-            },
-        )
-    else :
-        connection.execute.assert_not_called()
 
 
 @pytest.mark.parametrize("content", [ None, "{", "[]", '{"data_api_version": "3.0"}' ])
@@ -186,7 +192,6 @@ def test_cli_rejects_bad_input_before_side_effects( cli, content) -> None :
         path.unlink()
     else :
         path.write_text( content, encoding = "utf-8")
-    sys.argv.extend([ "--phone-number-id", "111" ])
     
     with pytest.raises(SystemExit) as error :
         flows.main()
@@ -204,23 +209,34 @@ def test_cli_stops_on_meta_failure( cli, capsys, stage) -> None :
     failure = httpx.Response( 400, json = { "error" : { "message" : "Rejected" } })
     if stage == "validation" :
         created["validation_errors"] = [ { "message" : "Invalid screen" } ]
-    post.side_effect = [
-        failure if stage == "create" else httpx.Response( 200, json = created),
-        failure if stage == "publish" else httpx.Response(
-            200, json = { "success" : False },
-        ),
-    ]
-    
-    flows.httpx.get.return_value = httpx.Response(
-        200,
-        json = {
-            "health_status" : {
-                "entities" : [
-                    { "errors" : [ { "error_description" : "endpoint_available: blocked" } ] }
-                ],
-            },
-        },
-    )
+    publishing = stage in { "publish", "unconfirmed" }
+    if publishing :
+        sys.argv[:] = [
+            "flows", "--publish", "--display-phone-number", "593000000000",
+            "--flow-name", "support",
+        ]
+        post.return_value = (
+            failure if stage == "publish" else
+            httpx.Response( 200, json = { "success" : False })
+        )
+        flows.httpx.get.side_effect = [
+            httpx.Response(200, json = {
+                "status"                    : "DRAFT",
+                "name"                      : "support",
+                "whatsapp_business_account" : { "id" : "123" },
+            }),
+            httpx.Response(200, json = {
+                "health_status" : {
+                    "entities" : [
+                        { "errors" : [ { "error_description" : "blocked" } ] }
+                    ],
+                },
+            }),
+        ]
+    else :
+        post.return_value = (
+            failure if stage == "create" else httpx.Response( 200, json = created)
+        )
     if stage in { "publish", "unconfirmed" } :
         error_type = SystemExit
     else :
@@ -228,15 +244,26 @@ def test_cli_stops_on_meta_failure( cli, capsys, stage) -> None :
     with pytest.raises(error_type) as error :
         flows.main()
     
-    provision.assert_not_called()
-    assert post.call_count == ( 1 if stage in { "create", "validation" } else 2 )
+    if publishing :
+        provision.assert_not_called()
+    else :
+        provision.assert_called_once_with( "123", [ "111" ])
+    post.assert_called_once()
     output = capsys.readouterr()
     assert not output.out
     if stage != "create" :
         assert "456" in output.err
+        registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
+        assert len(registrations) == 1
+        assert registrations[0].kwargs["flow_status"] == "DRAFT"
+    else :
+        flows.SyncSupabaseStorage.return_value.upsert_flow.assert_not_called()
     if stage in { "publish", "unconfirmed" } :
-        assert "endpoint_available: blocked" in str(error.value)
-        assert "--waba-id 123 --flow-id 456" in str(error.value)
+        assert "blocked" in str(error.value)
+        assert (
+            "--publish --display-phone-number 593000000000 --flow-name"
+            in str(error.value)
+        )
         assert flows.httpx.get.call_args.kwargs["params"] == { "fields" : "health_status" }
     else :
         flows.httpx.get.assert_not_called()
@@ -247,12 +274,16 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
     
     _path, provision, post = cli
     sys.argv[:] = [
-        "flows", "--waba-id", "123", "--flow-id", "456", "--phone-number-id", "111",
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support_v2",
     ]
     flows.httpx.get.return_value = httpx.Response(
         200,
         json = {
             "status"                    : status,
+            "name"                      : "support_v2",
+            "json_version"              : "7.2",
+            "data_api_version"          : "3.0",
             "validation_errors"         : [],
             "endpoint_uri"              : "https://example.com/flows/123",
             "whatsapp_business_account" : { "id" : "123" },
@@ -266,9 +297,7 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
     flows.main()
     
     if status == "DRAFT" :
-        provision.assert_called_once_with(
-            "123", [ "111" ],
-        )
+        provision.assert_not_called()
         assert post.call_count == 2
         assert post.call_args_list[0].args == ("https://example.com/flows/123",)
         assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
@@ -279,13 +308,24 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
     assert result["flow_id"] == "456"
     assert result["flow_status"] == "PUBLISHED"
     assert result["endpoint_uri"] == "https://example.com/flows/123"
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_wa_operator_by_display.assert_called_once_with("593000000000")
+    storage.get_active_flows_by_name.assert_called_once_with( "123", "support_v2")
+    registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
+    assert registrations[0].kwargs["flow_status"] == status
+    assert registrations[0].kwargs["flow_key"] == "support"
+    assert registrations[0].kwargs["handler_key"] == "test-handler"
+    assert registrations[0].kwargs["flow_name"] == "support_v2"
+    assert registrations[0].kwargs["flow_json_version"] == "7.2"
+    assert len(registrations) == ( 2 if status == "DRAFT" else 1 )
 
 
 def test_cli_rejects_draft_from_another_waba( cli) -> None :
     
     _path, provision, post = cli
     sys.argv[:] = [
-        "flows", "--waba-id", "123", "--flow-id", "456", "--phone-number-id", "111",
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support_v2",
     ]
     flows.httpx.get.return_value = httpx.Response(
         200,
@@ -299,57 +339,41 @@ def test_cli_rejects_draft_from_another_waba( cli) -> None :
     post.assert_not_called()
 
 
-@pytest.mark.parametrize( "existing_draft", [ False, True ])
 @pytest.mark.parametrize( "failure", [ 403, 404, 502, "timeout" ])
-def test_cli_preserves_setup_and_explains_pending_endpoint(
-    cli, capsys, existing_draft, failure,
+def test_cli_publish_preserves_draft_when_endpoint_is_unavailable(
+    cli, capsys, failure,
 ) -> None :
     
-    path, provision, post = cli
+    _path, provision, post = cli
     endpoint = "https://example.com/flows/123"
-    if existing_draft :
-        sys.argv[:] = [ "flows", "--waba-id", "123", "--flow-id", "456" ]
-        flows.httpx.get.return_value = httpx.Response(200, json = {
-            "status"                    : "DRAFT",
-            "endpoint_uri"              : endpoint,
-            "whatsapp_business_account" : { "id" : "123" },
-        })
-    else :
-        path.write_text('{"data_api_version": "3.0", "screens": []}', encoding = "utf-8")
-        sys.argv.extend([ "--endpoint-base-uri", "https://example.com/flows" ])
-        sys.argv.extend([ "--phone-number-id", "111" ])
-    probe_failure = (
+    sys.argv[:] = [
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support_v2",
+    ]
+    flows.httpx.get.return_value = httpx.Response(200, json = {
+        "status"                    : "DRAFT",
+        "name"                      : "support_v2",
+        "endpoint_uri"              : endpoint,
+        "whatsapp_business_account" : { "id" : "123" },
+    })
+    post.side_effect = [
         httpx.ConnectTimeout("Endpoint unavailable")
-        if failure == "timeout" else
-        httpx.Response(failure)
-    )
-    post.side_effect = (
-        [ probe_failure ] if existing_draft else
-        [ httpx.Response( 200, json = { "id" : "456" }), probe_failure ]
-    )
-    
+        if failure == "timeout" else httpx.Response(failure)
+    ]
     with pytest.raises(SystemExit) as error :
         flows.main()
-    
     assert error.value.code == 0
-    if existing_draft :
-        provision.assert_not_called()
-    else :
-        provision.assert_called_once()
+    provision.assert_not_called()
+    post.assert_called_once()
     assert post.call_args.args == (endpoint,)
-    assert post.call_count == ( 1 if existing_draft else 2 )
     output = capsys.readouterr()
     result, _ = json.JSONDecoder().raw_decode(output.out)
-    assert result["flow_id"] == "456"
     assert result["flow_status"] == "DRAFT"
     assert result["publication_pending"] is True
-    if not existing_draft :
-        assert result["provisioned_at"] == "now"
-    assert endpoint in output.err
-    assert "Implement or configure the Flow endpoint" in output.out
-    assert "WhatsApp Manager → Flows →" in output.out
-    assert "Health check (GOOD) → Publish" in output.out
-    assert "--waba-id 123 --flow-id 456" in output.out
+    assert "--publish --display-phone-number 593000000000 --flow-name" in output.out
+    registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
+    assert len(registrations) == 1
+    assert registrations[0].kwargs["flow_status"] == "DRAFT"
 
 
 @pytest.mark.parametrize(
@@ -361,9 +385,12 @@ def test_cli_distinguishes_endpoint_health_from_other_publication_failures(
 ) -> None :
     
     _path, provision, post = cli
-    sys.argv[:] = [ "flows", "--waba-id", "123", "--flow-id", "456" ]
+    sys.argv[:] = [
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support_v2",
+    ]
     draft = httpx.Response(200, json = {
-        "name"                      : "Support v2",
+        "name"                      : "support_v2",
         "status"                    : "DRAFT",
         "endpoint_uri"              : "https://example.com/flows/123",
         "whatsapp_business_account" : { "id" : "123" },
@@ -398,14 +425,167 @@ def test_cli_distinguishes_endpoint_health_from_other_publication_failures(
     provision.assert_not_called()
     assert post.call_count == 2
     assert post.call_args.kwargs["url"].endswith("/456/publish")
+    registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
+    assert len(registrations) == 1
+    assert registrations[0].kwargs["flow_status"] == "DRAFT"
     output = capsys.readouterr()
     if failure in { "health", "health_details_unavailable" } :
         result, _ = json.JSONDecoder().raw_decode(output.out)
         assert result["publication_pending"] is True
-        assert "Support v2 → Health check (GOOD) → Publish" in output.out
+        assert "support_v2 → Health check (GOOD) → Publish" in output.out
     else :
         assert not output.out
         assert "Implement or configure" not in output.err
+
+
+@pytest.mark.parametrize( "option", [ "--flow-key", "--handler-key" ])
+def test_cli_requires_registration_keys_before_side_effects( cli, option) -> None :
+    
+    _path, provision, post = cli
+    index = sys.argv.index(option)
+    del sys.argv[index:index + 2]
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 2
+    provision.assert_not_called()
+    post.assert_not_called()
+    flows.SyncSupabaseStorage.assert_not_called()
+
+
+@pytest.mark.parametrize( "failure", [ "missing-key", "permissions" ])
+def test_cli_stops_before_health_and_publication_if_registration_fails(
+    cli,
+    failure,
+) -> None :
+    
+    _path, _provision, post = cli
+    post.return_value = httpx.Response( 200, json = { "id" : "456" })
+    register = flows.SyncSupabaseStorage.return_value.upsert_flow
+    if failure == "missing-key" :
+        register.return_value = None
+        error = RuntimeError
+    else :
+        register.side_effect = InsufficientPrivilege("denied")
+        error = InsufficientPrivilege
+    with pytest.raises(error) :
+        flows.main()
+    assert post.call_count == 1
+    register.assert_called_once()
+
+
+def test_cli_registers_existing_invalid_draft_without_publishing( cli) -> None :
+    
+    _path, provision, post = cli
+    sys.argv[:] = [
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support_v2",
+    ]
+    flows.httpx.get.return_value = httpx.Response(200, json = {
+        "status"                    : "DRAFT",
+        "validation_errors"         : [ { "message" : "Invalid screen" } ],
+        "whatsapp_business_account" : { "id" : "123" },
+    })
+    with pytest.raises( RuntimeError, match = "registered but has validation errors") :
+        flows.main()
+    registration = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args
+    assert registration.kwargs["flow_status"] == "DRAFT"
+    provision.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://example.com/flows",
+        "https://example.com?query=value",
+        "https://example.com#fragment",
+        "https://user:password@example.com",
+        "https://@example.com",
+        "https://example.com:invalid",
+        "https://example.com:65536",
+        "https://example.com:0",
+        "https://exa mple.com",
+        "http://example.com",
+        "https://",
+    ],
+)
+def test_cli_rejects_invalid_endpoint_origin_before_io( cli, origin) -> None :
+    
+    _path, provision, post = cli
+    sys.argv.extend([ "--endpoint-base-uri", origin ])
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 2
+    flows.SyncSupabaseStorage.assert_not_called()
+    provision.assert_not_called()
+    post.assert_not_called()
+
+
+def test_cli_rejects_existing_flow_key_before_rotating_keys( cli) -> None :
+    
+    _path, provision, post = cli
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_active_flow.return_value = { "flow_id" : "456" }
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 2
+    storage.get_active_flow.assert_called_once_with( "123", "support")
+    storage.check_flow_waba_provisioning.assert_not_called()
+    storage.upsert_flow.assert_not_called()
+    provision.assert_not_called()
+    post.assert_not_called()
+    flows.httpx.get.assert_not_called()
+
+
+@pytest.mark.parametrize( "lookup, count", [ ( "phone", 0 ), ( "flow", 0 ), ( "flow", 2 ) ])
+def test_cli_rejects_missing_or_ambiguous_lookup( cli, lookup, count) -> None :
+    
+    _path, provision, post = cli
+    sys.argv[:] = [
+        "flows", "--publish", "--display-phone-number", "593000000000",
+        "--flow-name", "support",
+    ]
+    storage = flows.SyncSupabaseStorage.return_value
+    if lookup == "phone" :
+        storage.get_wa_operator_by_display.return_value = None
+    else :
+        storage.get_active_flows_by_name.return_value = [ { "flow_id" : "456" } ] * count
+    with pytest.raises( SystemExit, match = "2") :
+        flows.main()
+    provision.assert_not_called()
+    post.assert_not_called()
+    flows.httpx.get.assert_not_called()
+    storage.upsert_flow.assert_not_called()
+    storage.check_flow_waba_provisioning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        [],
+        [ "--create-draft", "--publish" ],
+        [ "--create-draft" ],
+        [ "--publish" ],
+        [ "--publish", "--flow-name", "support", "--flow-json", "support.json" ],
+        [ "--publish", "--flow-name", "support", "--handler-key", "other" ],
+        [ "--publish", "--flow-name", "support", "--waba-id", "123" ],
+        [ "--publish", "--flow-name", "support", "--phone-number-id", "111" ],
+        [ "--publish", "--flow-name", "support", "--flow-id", "456" ],
+    ],
+)
+def test_cli_rejects_invalid_modes_before_io( cli, arguments) -> None :
+    
+    _path, provision, post = cli
+    sys.argv[:] = [
+        "flows", "--display-phone-number", "593000000000", *(arguments),
+    ]
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 2
+    flows.SyncSupabaseStorage.assert_not_called()
+    provision.assert_not_called()
+    post.assert_not_called()
+    flows.httpx.get.assert_not_called()
 
 
 @pytest.mark.parametrize(
