@@ -29,8 +29,8 @@
 
 DO $$
 DECLARE
-  v_display_phone_number public.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
-  v_contact_identifier   public.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
+  v_display_phone_number wa_agents.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
+  v_contact_identifier   wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
   v_contacts             BIGINT[];
   v_matching_contacts    BIGINT;
 BEGIN

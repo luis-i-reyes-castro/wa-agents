@@ -30,7 +30,7 @@
 
 DO $$
 DECLARE
-  v_display_phone_number public.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
+  v_display_phone_number wa_agents.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
   v_contacts             BIGINT[];
   v_matching_contacts    BIGINT;
 BEGIN
