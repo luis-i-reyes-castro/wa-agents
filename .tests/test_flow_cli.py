@@ -16,14 +16,14 @@ from wa_agents import flows
 @pytest.fixture
 def cli( monkeypatch, tmp_path) :
     
+    monkeypatch.chdir(tmp_path)
     path = tmp_path / "support.json"
     path.write_text('{"version": "7.1", "screens": []}', encoding = "utf-8")
     monkeypatch.setattr(
         sys,
         "argv",
         [ "flows", "--create-draft", "--display-phone-number", "593000000000",
-          "--flow-json", str(path),
-          "--flow-key", "support", "--handler-key", "test-handler" ],
+          "--handler-key", "support" ],
     )
     monkeypatch.setenv( "WA_TOKEN", "test-token")
     storage = Mock()
@@ -75,7 +75,7 @@ def test_cli_creates_and_registers_draft_without_publication( cli, capsys) -> No
         "flow_key"          : "support",
         "flow_id"           : "456",
         "flow_name"         : "support",
-        "handler_key"       : "test-handler",
+        "handler_key"       : "support",
         "flow_status"       : "DRAFT",
         "flow_json_version" : "7.1",
         "data_api_version"  : "3.0",
@@ -100,7 +100,6 @@ def test_cli_combines_provisioning_and_endpoint_flow(
     path, provision, post = cli
     path.write_text('{"data_api_version": "3.0", "screens": []}', encoding = "utf-8")
     sys.argv.extend([
-        "--flow-name", "support_v2",
         "--flow-category", "CUSTOMER_SUPPORT",
         "--flow-category", "CONTACT_US",
         "--endpoint-base-uri", origin,
@@ -118,7 +117,7 @@ def test_cli_combines_provisioning_and_endpoint_flow(
     post.assert_called_once()
     flows.httpx.get.assert_not_called()
     payload = post.call_args.kwargs["json"]
-    assert payload["name"] == "support_v2"
+    assert payload["name"] == "support"
     assert payload["categories"] == [ "CUSTOMER_SUPPORT", "CONTACT_US" ]
     assert payload["endpoint_uri"] == "https://example.com/flows/123"
     output = capsys.readouterr()
@@ -126,7 +125,7 @@ def test_cli_combines_provisioning_and_endpoint_flow(
     assert "exempt this endpoint from incoming payload filters" in output.err
     assert "Then run:" in output.err
     assert (
-        "--publish --display-phone-number 593000000000 --flow-name support_v2"
+        "--publish --display-phone-number 593000000000 --flow-name support"
         in output.err
     )
     result = json.loads(output.out)
@@ -438,11 +437,10 @@ def test_cli_distinguishes_endpoint_health_from_other_publication_failures(
         assert "Implement or configure" not in output.err
 
 
-@pytest.mark.parametrize( "option", [ "--flow-key", "--handler-key" ])
-def test_cli_requires_registration_keys_before_side_effects( cli, option) -> None :
+def test_cli_requires_handler_key_before_side_effects( cli) -> None :
     
     _path, provision, post = cli
-    index = sys.argv.index(option)
+    index = sys.argv.index("--handler-key")
     del sys.argv[index:index + 2]
     with pytest.raises(SystemExit) as error :
         flows.main()
@@ -571,6 +569,9 @@ def test_cli_rejects_missing_or_ambiguous_lookup( cli, lookup, count) -> None :
         [ "--update", "--flow-name", "support", "--flow-json", "support.json",
           "--handler-key", "other" ],
         [ "--create-draft" ],
+        [ "--create-draft", "--handler-key", "support", "--flow-name", "other" ],
+        [ "--create-draft", "--handler-key", "support", "--flow-json", "other.json" ],
+        [ "--create-draft", "--handler-key", "support", "--flow-key", "other" ],
         [ "--publish" ],
         [ "--publish", "--flow-name", "support", "--flow-json", "support.json" ],
         [ "--publish", "--flow-name", "support", "--handler-key", "other" ],

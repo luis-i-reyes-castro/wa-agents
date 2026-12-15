@@ -652,19 +652,15 @@ def main() -> None :
     parser.add_argument(
         "--flow-json",
         type = Path,
-        help = "Flow JSON file for creation or update",
-    )
-    parser.add_argument(
-        "--flow-key",
-        help = "Application Flow key used by the handler",
+        help = "Required for update; draft creation reads <handler-key>.json",
     )
     parser.add_argument(
         "--handler-key",
-        help = "Registered application handler key",
+        help = "Required for draft creation; also sets the Flow key, name, and JSON stem",
     )
     parser.add_argument(
         "--flow-name",
-        help = "Required for publish/update; defaults to the filename stem for a draft",
+        help = "Required for publish/update; draft creation uses --handler-key",
     )
     parser.add_argument(
         "--flow-category",
@@ -681,11 +677,18 @@ def main() -> None :
     args = parser.parse_args()
     
     if args.create_draft :
-        if not all([ args.flow_json, args.flow_key, args.handler_key ]) :
+        if not args.handler_key :
             parser.error(
-                f"In {here()}: --create-draft requires --flow-json, --flow-key, "
-                "and --handler-key"
+                f"In {here()}: --create-draft requires --handler-key"
             )
+        if any([ args.flow_json, args.flow_name ]) :
+            parser.error(
+                f"In {here()}: --create-draft derives the JSON filename and "
+                f"Flow name from --handler-key"
+            )
+        args.flow_json = Path(f"{args.handler_key}.json")
+        args.flow_name = args.handler_key
+    
     else :
         operation = "--update" if args.update else "--publish"
         
@@ -697,7 +700,6 @@ def main() -> None :
         
         if any([
             args.flow_json if args.publish else None,
-            args.flow_key,
             args.handler_key,
             args.flow_category,
             args.endpoint_base_uri,
@@ -773,10 +775,11 @@ def main() -> None :
             if args.update :
                 storage.check_flow_registration( waba_id, registered)
         else :
-            if storage.get_active_flow( waba_id, args.flow_key) :
+            if storage.get_active_flow( waba_id, args.handler_key) :
                 parser.error(
-                    f"In {here()}: An active Flow already uses this --flow-key in "
-                    "the selected WABA. Use --publish for the existing Flow; "
+                    f"In {here()}: An active Flow already uses this --handler-key "
+                    "as its Flow key in the selected WABA. "
+                    "Use --publish for the existing Flow; "
                     "no keys were provisioned and no draft was created."
                 )
             storage.check_flow_waba_provisioning(waba_id)
@@ -791,9 +794,7 @@ def main() -> None :
         ) from ex
     
     flow_id           = registered["flow_id"] if registered else None
-    flow_name         = args.flow_name or (
-        args.flow_json.stem if args.flow_json else flow_id
-    )
+    flow_name         = args.flow_name
     flow_status       = "DRAFT"
     endpoint_uri      = None
     validation_errors = []
@@ -803,7 +804,7 @@ def main() -> None :
     data_api_version  = (
         definition.get( "data_api_version", "3.0") if args.flow_json else "3.0"
     )
-    flow_key          = registered["flow_key"] if registered else args.flow_key
+    flow_key          = registered["flow_key"]    if registered else args.handler_key
     handler_key       = registered["handler_key"] if registered else args.handler_key
     result            = { "waba_id" : waba_id }
     

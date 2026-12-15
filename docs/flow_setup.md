@@ -41,21 +41,20 @@ Provisioning generates a new RSA key pair, stores its encrypted private key, upl
 Use this mode for initial setup; use `--publish` after endpoint setup to preserve the key and draft.
 If the WABA already has an active registration with the same `flow_key`, creation stops before key provisioning or Meta requests.
 
-Prepare the Flow definition JSON and run:
+Save the Flow definition as `support-handler.json` in the working directory and run:
 ```bash
 python -m wa_agents.flows \
   --create-draft \
   --display-phone-number 593000000000 \
-  --flow-json path/to/flow.json \
-  --flow-key customer-support \
   --handler-key support-handler \
-  --flow-name customer_support_v2 \
   --flow-category CUSTOMER_SUPPORT \
   --endpoint-base-uri https://whatsapp.example.com
 ```
 
-The name defaults to the JSON filename stem; the category defaults to `CUSTOMER_SUPPORT`.
-`--flow-json`, `--flow-key`, and `--handler-key` are required for `--create-draft`; `--publish` reuses the saved registration.
+`--handler-key` is required for `--create-draft` and supplies the Flow key, Meta Flow name, and JSON filename stem.
+The CLI reads `<handler-key>.json` from the working directory; separate `--flow-key`, `--flow-name`, and `--flow-json` options are not accepted for draft creation.
+The category defaults to `CUSTOMER_SUPPORT`.
+`--publish` and `--update` use `--flow-name` and preserve the saved registration keys, including existing keys that differ from the handler key.
 Repeat `--flow-category` if multiple categories are needed.
 For a Flow without a data endpoint, omit `--endpoint-base-uri`.
 The option is required when the JSON declares `data_api_version`.
@@ -81,7 +80,7 @@ Then run:
 python -m wa_agents.flows \
   --publish \
   --display-phone-number 593000000000 \
-  --flow-name customer_support_v2
+  --flow-name support-handler
 ```
 
 `--publish` looks up the active Flow registration by name within the selected phone's WABA, then checks its current Meta status and endpoint URI.
@@ -119,7 +118,7 @@ To replace the JSON definition of a registered draft or published Flow, run:
 python -m wa_agents.flows \
   --update \
   --display-phone-number 593000000000 \
-  --flow-name customer_support_v2 \
+  --flow-name support-handler \
   --flow-json path/to/updated_flow.json
 ```
 

@@ -958,10 +958,7 @@ First, provision keys and create and register a draft:
 python -m wa_agents.flows \
   --create-draft \
   --display-phone-number 593000000000 \
-  --flow-json path/to/flow.json \
-  --flow-key customer-support \
   --handler-key support-handler \
-  --flow-name customer_support_v2 \
   --flow-category CUSTOMER_SUPPORT \
   --endpoint-base-uri https://whatsapp.example.com
 ```
@@ -970,8 +967,10 @@ The CLI resolves the active business registration's WABA and Meta phone ID from 
 This command uses `ENCRYPTION_KEY`, `WA_TOKEN`, and the shared database connection URL.
 Subscribe the Meta app to both the `messages` and `flows` webhook fields.
 
-`--flow-name` defaults to the filename without its extension, and `--flow-category` defaults to `CUSTOMER_SUPPORT`; repeat the category option to supply multiple categories.
-`--flow-key` and `--handler-key` are required for `--create-draft`; `--publish` reuses their saved values.
+`--create-draft` requires `--handler-key` and reads `<handler-key>.json` from the working directory (`support-handler.json` above).
+The handler key also supplies the Flow key and Meta Flow name; separate `--flow-key`, `--flow-name`, and `--flow-json` options are not accepted for draft creation.
+`--flow-category` defaults to `CUSTOMER_SUPPORT`; repeat it to supply multiple categories.
+`--publish` and `--update` continue resolving existing registrations through `--flow-name` and preserve their saved keys; `--update` requires `--flow-json`.
 `--endpoint-base-uri` is required when the JSON declares `data_api_version`; omit it for a Flow without a data endpoint.
 Supply only the public hostname or HTTPS origin, without a path; the command appends `/flows/<WABA_ID>` using the resolved WABA.
 A bare hostname is treated as HTTPS; a trailing slash is accepted.
@@ -994,7 +993,7 @@ Then check and publish the registered draft:
 python -m wa_agents.flows \
   --publish \
   --display-phone-number 593000000000 \
-  --flow-name customer_support_v2
+  --flow-name support-handler
 ```
 
 `--publish` resolves the active Flow by name within the selected WABA; a missing or ambiguous registration stops before Meta requests.
@@ -1013,7 +1012,7 @@ To upload an edited definition and attempt republication under the same Flow ID:
 python -m wa_agents.flows \
   --update \
   --display-phone-number 593000000000 \
-  --flow-name customer_support_v2 \
+  --flow-name support-handler \
   --flow-json path/to/updated_flow.json
 ```
 
