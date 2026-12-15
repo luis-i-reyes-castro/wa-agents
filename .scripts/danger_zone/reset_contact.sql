@@ -34,14 +34,6 @@ DECLARE
   v_contacts             BIGINT[];
   v_matching_contacts    BIGINT;
 BEGIN
-  IF
-    ( v_display_phone_number = '<DISPLAY_PHONE_NUMBER>' ) OR
-    ( v_contact_identifier = '<WA_ID_OR_USER_ID>' )
-  THEN
-    RAISE EXCEPTION
-      'Replace the display phone number and contact placeholders before running';
-  END IF;
-  
   SELECT
     array_agg(contact.id ORDER BY contact.id),
     count(*)

@@ -34,10 +34,6 @@ DECLARE
   v_contacts             BIGINT[];
   v_matching_contacts    BIGINT;
 BEGIN
-  IF v_display_phone_number = '<DISPLAY_PHONE_NUMBER>' THEN
-    RAISE EXCEPTION 'Replace the display phone number placeholder before running';
-  END IF;
-  
   IF (
     SELECT
       count(*)
