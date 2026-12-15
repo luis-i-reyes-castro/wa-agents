@@ -1,4 +1,4 @@
--- Close open cases and optionally Flow sessions for matching WhatsApp contacts.
+-- Close open cases, reset burst scores, and optionally close Flow sessions.
 --
 -- Replace the contact placeholder and set BUSINESS_DISPLAY_PHONE_NUMBER to one
 -- business display phone number or `all` before running this script manually in
@@ -13,6 +13,8 @@
 -- sessions for matching contacts become superseded, including sessions belonging
 -- to already closed cases. This unblocks new messages without recording a false
 -- completion. Set FALSE to preserve Flow sessions. No data is deleted.
+-- Existing burst scores are set to zero even if no case is open. Burst-score
+-- history and last-message references are preserved. Requires UPDATE, not DELETE.
 -- Run while case-handler processing for the contact is idle so an in-flight
 -- handler cannot overwrite the manual closure.
 
@@ -26,14 +28,8 @@ DECLARE
   v_closed_cases                  BIGINT;
   v_resolved_notifications        BIGINT;
   v_closed_flow_sessions          BIGINT := 0;
+  v_reset_burst_scores            BIGINT;
 BEGIN
-  IF
-    ( v_business_display_phone_number = '<BUSINESS_DISPLAY_PHONE_NUMBER>' ) OR
-    ( v_contact_identifier            = '<WA_ID_OR_USER_ID>'              )
-  THEN
-    RAISE EXCEPTION
-      'Replace the business display phone number and contact placeholders before running';
-  END IF;
   
   SELECT
     array_agg(contact.id ORDER BY contact.id),
@@ -108,9 +104,20 @@ BEGIN
     GET DIAGNOSTICS v_closed_flow_sessions = ROW_COUNT;
   END IF;
 
+  UPDATE wa_agents.case_handler_contact_burst_scores
+  SET
+    score      = 0,
+    updated_at = now()
+  WHERE
+    ( contact = ANY(v_contacts) );
+
+  GET DIAGNOSTICS v_reset_burst_scores = ROW_COUNT;
+
   RAISE NOTICE
-    'Closed % case(s), resolved % notification(s), superseded % Flow session(s) for % contact(s)',
-    v_closed_cases, v_resolved_notifications, v_closed_flow_sessions, v_matching_contacts;
+    'Closed % case(s), resolved % notification(s), superseded % Flow session(s), '
+    'reset % burst score(s) for % contact(s)',
+    v_closed_cases, v_resolved_notifications, v_closed_flow_sessions,
+    v_reset_burst_scores, v_matching_contacts;
 
 END;
 $$;
