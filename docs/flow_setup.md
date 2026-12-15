@@ -1,6 +1,6 @@
 # WhatsApp Flow Setup Guide
 
-Use this guide to provision encryption keys, create and register a Flow, and publish it for chatbot use.
+Use this guide to provision encryption keys, create and register a Flow, publish it for chatbot use, and update its definition later.
 The commands use the `wa_agents.flows` CLI and assume an endpoint-backed Flow.
 Replace the example display number, filename, and hostname with your deployment's values.
 The project has one database shared by the listener and worker, whether they run separately or as a combined server.
@@ -111,3 +111,26 @@ The listener's `/healthz` checks database access only and can pass even when its
 
 Flow lifecycle webhooks are audit events and do not create or update that registration automatically.
 For repeatable testing without deleting keys or definitions, use the [contact reset guidance](flow_lessons_learned.md#preserve-configuration-when-resetting-test-state).
+
+## 5. Update an Existing Flow
+
+To replace the JSON definition of a registered draft or published Flow, run:
+```bash
+python -m wa_agents.flows \
+  --update \
+  --display-phone-number 593000000000 \
+  --flow-name customer_support_v2 \
+  --flow-json path/to/updated_flow.json
+```
+
+The command checks the local JSON, resolves the active Flow by name within the selected phone's WABA, and checks database connectivity and the Flow upsert's SELECT/INSERT/UPDATE permissions before any Meta request.
+The permission check uses `EXPLAIN` without writing data; runtime constraints, row-level policies, or a later connection failure can still prevent persistence.
+It verifies the Flow's WABA and current status with Meta, uploads the JSON to the existing Flow's `/assets` endpoint, saves the updated registration as `DRAFT`, and attempts publication using the same endpoint checks as `--publish`.
+The Flow ID, application `flow_key`, handler, endpoint URI, and encryption keys are reused; do not supply creation-only options.
+If the new definition declares `data_api_version`, the existing Meta Flow must already have an endpoint URI configured.
+
+Meta supports editing newer published Flows under the same ID, and editing returns the Flow to `DRAFT` until it is published again; see the [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) and [Meta changelog](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/changelog/).
+An upload rejected by Meta stops the command without creating a replacement Flow.
+Validation errors stop publication; correct the JSON and rerun `--update`.
+If upload succeeds but endpoint checks or publication fail, fix the reported issue and use `--publish` with the same name to resume without uploading the file again.
+An endpoint failure retains the existing convention of `publication_pending: true` and exit status 0; check the reported Flow status.

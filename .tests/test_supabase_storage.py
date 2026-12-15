@@ -814,3 +814,46 @@ def test_flow_setup_preflight_plans_without_writing(
         )
         if asynchronous :
             connection.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize( "asynchronous", [ False, True ])
+@pytest.mark.parametrize( "denied", [ False, True ])
+def test_flow_registration_preflight_plans_without_writing(
+    monkeypatch, asynchronous, denied,
+) -> None :
+    
+    flow = {
+        "flow_id" : "456", "flow_name" : "support", "flow_key" : "support",
+        "handler_key" : "test-handler", "flow_status" : "PUBLISHED",
+        "flow_json_version" : "7.1", "data_api_version" : "3.0",
+        "endpoint_uri" : None,
+    }
+    if asynchronous :
+        storage = supabase.AsyncSupabaseStorage("postgresql://test")
+        connection = AsyncMock()
+        connection.__aenter__.return_value = connection
+        connect = AsyncMock(return_value = connection)
+        monkeypatch.setattr( supabase, "AsyncConnection", Mock(connect = connect))
+    else :
+        storage = supabase.SyncSupabaseStorage("postgresql://test")
+        connection = Mock()
+        connect = Mock(return_value = nullcontext(connection))
+        monkeypatch.setattr( supabase, "connect", connect)
+    if denied :
+        connection.execute.side_effect = InsufficientPrivilege("denied")
+    with pytest.raises(InsufficientPrivilege) if denied else nullcontext() :
+        if asynchronous :
+            asyncio.run(storage.check_flow_registration( "123", flow))
+        else :
+            storage.check_flow_registration( "123", flow)
+    connect.assert_called_once_with(
+        conninfo        = "postgresql://test",
+        connect_timeout = 10,
+        options         = "-c statement_timeout=10000",
+    )
+    connection.execute.assert_called_once_with(
+        "EXPLAIN " + supabase.SQL_UPSERT_FLOW,
+        { **flow, "waba_id" : "123" },
+    )
+    if asynchronous :
+        connection.execute.assert_awaited_once()

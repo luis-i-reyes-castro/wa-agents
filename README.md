@@ -937,7 +937,7 @@ These are useful when mapping incoming WhatsApp JSON to your bot routing logic.
 
 ## WhatsApp Flows
 
-Start with the [Flow setup guide](docs/flow_setup.md) for creation, key provisioning, and publication.
+Start with the [Flow setup guide](docs/flow_setup.md) for creation, key provisioning, publication, and updates.
 See [Flow lessons learned](docs/flow_lessons_learned.md) for troubleshooting and recovery, and [Flow mechanics](docs/flow_mechanics.md) for the request/response sequence.
 
 The worker exposes an encrypted data endpoint at its explicit `flow_endpoint_path`.
@@ -1007,6 +1007,20 @@ An already-published registered Flow is synchronized with its current metadata w
 Use a token for the connected Meta app.
 Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) enforces the remaining publication checks.
 If publication is completed in WhatsApp Manager, rerun the `--publish` command to synchronize the application's saved status.
+
+To upload an edited definition and attempt republication under the same Flow ID:
+```bash
+python -m wa_agents.flows \
+  --update \
+  --display-phone-number 593000000000 \
+  --flow-name customer_support_v2 \
+  --flow-json path/to/updated_flow.json
+```
+
+`--update` checks database connectivity, resolves the registered Flow by name, and checks the Flow upsert's permissions before making Meta requests.
+It reuses the existing keys, handler, and endpoint URI, uploads the JSON, registers the updated draft, and attempts publication.
+Fix validation errors by rerunning `--update` with corrected JSON; after endpoint or publication failures, resume with `--publish`.
+See [updating an existing Flow](docs/flow_setup.md#5-update-an-existing-flow) for details.
 
 Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
 Decrypted endpoint payloads, application state, and responses are encrypted at rest.

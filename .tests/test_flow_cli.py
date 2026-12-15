@@ -564,6 +564,12 @@ def test_cli_rejects_missing_or_ambiguous_lookup( cli, lookup, count) -> None :
     [
         [],
         [ "--create-draft", "--publish" ],
+        [ "--update", "--publish" ],
+        [ "--update" ],
+        [ "--update", "--flow-name", "support" ],
+        [ "--update", "--flow-json", "support.json" ],
+        [ "--update", "--flow-name", "support", "--flow-json", "support.json",
+          "--handler-key", "other" ],
         [ "--create-draft" ],
         [ "--publish" ],
         [ "--publish", "--flow-name", "support", "--flow-json", "support.json" ],
@@ -586,6 +592,174 @@ def test_cli_rejects_invalid_modes_before_io( cli, arguments) -> None :
     provision.assert_not_called()
     post.assert_not_called()
     flows.httpx.get.assert_not_called()
+
+
+@pytest.fixture
+def update_cli( cli) :
+    
+    path, _provision, post = cli
+    path.write_text(
+        '{"version": "7.3", "data_api_version": "3.0", "screens": []}',
+        encoding = "utf-8",
+    )
+    sys.argv[:] = [
+        "flows", "--update", "--display-phone-number", "593000000000",
+        "--flow-name", "support", "--flow-json", str(path),
+    ]
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_active_flows_by_name.return_value[0].update(
+        flow_name = "support", flow_status = "PUBLISHED", flow_json_version = "7.1",
+        data_api_version = "3.0", endpoint_uri = "https://example.com/flows/123",
+    )
+    flows.httpx.get.return_value = httpx.Response(200, json = {
+        "status"                    : "PUBLISHED",
+        "name"                      : "support",
+        "json_version"              : "7.1",
+        "endpoint_uri"              : "https://example.com/flows/123",
+        "whatsapp_business_account" : { "id" : "123" },
+    })
+    post.side_effect = [
+        httpx.Response( 200, json = { "success" : True, "validation_errors" : [] }),
+        httpx.Response( 400, text = "Invalid JSON"),
+        httpx.Response( 200, json = { "success" : True }),
+    ]
+    
+    return cli
+
+
+@pytest.mark.parametrize( "status", [ "DRAFT", "PUBLISHED" ])
+def test_cli_updates_same_flow_and_republishes( update_cli, capsys, status) -> None :
+    
+    path, provision, post = update_cli
+    draft = flows.httpx.get.return_value.json()
+    draft.update( status = status, validation_errors = [ { "message" : "Old error" } ])
+    flows.httpx.get.return_value = httpx.Response( 200, json = draft)
+    storage = flows.SyncSupabaseStorage.return_value
+    events = Mock()
+    events.attach_mock( storage.get_wa_operator_by_display, "phone")
+    events.attach_mock( storage.get_active_flows_by_name, "lookup")
+    events.attach_mock( storage.check_flow_registration, "check")
+    events.attach_mock( flows.httpx.get, "get")
+    events.attach_mock( post, "post")
+    events.attach_mock( storage.upsert_flow, "register")
+    flows.main()
+    
+    assert [ call[0] for call in events.mock_calls ] == [
+        "phone", "lookup", "check", "get", "post", "register", "post", "post", "register",
+    ]
+    storage.check_flow_registration.assert_called_once_with(
+        "123", storage.get_active_flows_by_name.return_value[0],
+    )
+    upload = post.call_args_list[0].kwargs
+    assert upload["url"] == f"{flows.META_GRAPH_API_URL}/456/assets"
+    assert upload["data"] == { "name" : "flow.json", "asset_type" : "FLOW_JSON" }
+    assert upload["files"]["file"] == (
+        "flow.json", path.read_text(encoding = "utf-8"), "application/json",
+    )
+    assert "Content-Type" not in upload["headers"]
+    assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
+    registrations = storage.upsert_flow.call_args_list
+    assert [ call.kwargs["flow_status"] for call in registrations ] == [
+        "DRAFT", "PUBLISHED",
+    ]
+    assert registrations[-1].kwargs["flow_json_version"] == "7.3"
+    assert registrations[-1].kwargs["flow_key"] == "support"
+    assert registrations[-1].kwargs["handler_key"] == "test-handler"
+    provision.assert_not_called()
+    storage.check_flow_waba_provisioning.assert_not_called()
+    result = json.loads(capsys.readouterr().out)
+    assert result["flow_id"] == "456"
+    assert result["flow_status"] == "PUBLISHED"
+
+
+@pytest.mark.parametrize(
+    "failure", [ "connection", "permissions", "missing", "ambiguous" ],
+)
+def test_cli_update_preflight_stops_before_meta( update_cli, failure) -> None :
+    
+    _path, provision, post = update_cli
+    storage = flows.SyncSupabaseStorage.return_value
+    if failure == "connection" :
+        storage.get_wa_operator_by_display.side_effect = InvalidPassword("denied")
+    elif failure == "permissions" :
+        storage.check_flow_registration.side_effect = InsufficientPrivilege("denied")
+    else :
+        storage.get_active_flows_by_name.return_value *= 0 if failure == "missing" else 2
+    with pytest.raises(SystemExit) :
+        flows.main()
+    post.assert_not_called()
+    flows.httpx.get.assert_not_called()
+    provision.assert_not_called()
+    storage.upsert_flow.assert_not_called()
+
+
+@pytest.mark.parametrize( "failure", [ "validation", "rejected", "unconfirmed", "timeout" ])
+def test_cli_update_upload_errors_stop_publication( update_cli, failure) -> None :
+    
+    _path, provision, post = update_cli
+    error = RuntimeError
+    if failure == "validation" :
+        response = httpx.Response(200, json = {
+            "success" : True, "validation_errors" : [ { "message" : "Invalid screen" } ],
+        })
+    elif failure == "rejected" :
+        response = httpx.Response(400, json = {
+            "error" : { "message" : "Flow cannot be updated" },
+        })
+    elif failure == "unconfirmed" :
+        response = httpx.Response( 200, json = { "success" : False })
+    else :
+        response = httpx.ReadTimeout("Upload timed out")
+        error = httpx.ReadTimeout
+    post.side_effect = [ response ]
+    with pytest.raises(error) :
+        flows.main()
+    post.assert_called_once()
+    provision.assert_not_called()
+    register = flows.SyncSupabaseStorage.return_value.upsert_flow
+    if failure == "validation" :
+        register.assert_called_once()
+        assert register.call_args.kwargs["flow_status"] == "DRAFT"
+    else :
+        register.assert_not_called()
+
+
+def test_cli_update_preserves_draft_when_endpoint_fails( update_cli, capsys) -> None :
+    
+    _path, provision, post = update_cli
+    post.side_effect = [
+        httpx.Response( 200, json = { "success" : True }),
+        httpx.Response( 403, text = "Forbidden"),
+    ]
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 0
+    assert post.call_count == 2
+    register = flows.SyncSupabaseStorage.return_value.upsert_flow
+    register.assert_called_once()
+    assert register.call_args.kwargs["flow_status"] == "DRAFT"
+    result, _ = json.JSONDecoder().raw_decode(capsys.readouterr().out)
+    assert result["publication_pending"] is True
+    assert result["flow_id"] == "456"
+    provision.assert_not_called()
+
+
+@pytest.mark.parametrize( "failure", [ "waba", "status", "endpoint" ])
+def test_cli_update_rejects_unsuitable_flow( update_cli, failure) -> None :
+    
+    _path, _provision, post = update_cli
+    draft = flows.httpx.get.return_value.json()
+    if failure == "waba" :
+        draft["whatsapp_business_account"] = { "id" : "999" }
+    elif failure == "status" :
+        draft["status"] = "DEPRECATED"
+    else :
+        del draft["endpoint_uri"]
+    flows.httpx.get.return_value = httpx.Response( 200, json = draft)
+    with pytest.raises(SystemExit) :
+        flows.main()
+    post.assert_not_called()
+    flows.SyncSupabaseStorage.return_value.upsert_flow.assert_not_called()
 
 
 @pytest.mark.parametrize(

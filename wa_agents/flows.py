@@ -622,11 +622,11 @@ def provision_flow_waba(
 
 def main() -> None :
     """
-    Create and register a Flow draft, or check and publish a registered Flow
+    Create, update, or publish a registered Flow
     """
     
     parser = argparse.ArgumentParser(
-        description = "Create a WhatsApp Flow draft or publish it by name",
+        description = "Create a WhatsApp Flow draft, or update and publish it by name",
     )
     mode = parser.add_mutually_exclusive_group(required = True)
     mode.add_argument(
@@ -639,6 +639,11 @@ def main() -> None :
         action = "store_true",
         help   = "Check and publish a registered Flow by name without rotating keys",
     )
+    mode.add_argument(
+        "--update",
+        action = "store_true",
+        help   = "Replace a registered Flow's JSON and attempt republication",
+    )
     parser.add_argument(
         "--display-phone-number",
         required = True,
@@ -647,7 +652,7 @@ def main() -> None :
     parser.add_argument(
         "--flow-json",
         type = Path,
-        help = "New Flow JSON file",
+        help = "Flow JSON file for creation or update",
     )
     parser.add_argument(
         "--flow-key",
@@ -659,7 +664,7 @@ def main() -> None :
     )
     parser.add_argument(
         "--flow-name",
-        help = "Required for publication; defaults to the JSON filename stem for a draft",
+        help = "Required for publish/update; defaults to the filename stem for a draft",
     )
     parser.add_argument(
         "--flow-category",
@@ -682,22 +687,33 @@ def main() -> None :
                 "and --handler-key"
             )
     else :
+        operation = "--update" if args.update else "--publish"
+        
         if not args.flow_name :
-            parser.error(f"In {here()}: --publish requires --flow-name")
+            parser.error(f"In {here()}: {operation} requires --flow-name")
+        
+        if ( args.update and ( not args.flow_json ) ) :
+            parser.error(f"In {here()}: --update requires --flow-json")
+        
         if any([
-            args.flow_json,
+            args.flow_json if args.publish else None,
             args.flow_key,
             args.handler_key,
             args.flow_category,
             args.endpoint_base_uri,
         ]) :
-            parser.error(f"In {here()}: --publish reuses the registered Flow's metadata")
+            parser.error(
+                f"In {here()}: {operation} reuses the registered Flow's metadata"
+            )
     
     endpoint_base_uri = None
+    
     if args.endpoint_base_uri :
+        
         endpoint_base_uri = args.endpoint_base_uri
         if "://" not in endpoint_base_uri :
             endpoint_base_uri = f"https://{endpoint_base_uri}"
+        
         try :
             origin = urlsplit(endpoint_base_uri)
             if (
@@ -712,24 +728,30 @@ def main() -> None :
                 ( origin.fragment                )
             ) :
                 raise ValueError("Expected an HTTPS hostname without a path")
+        
         except ValueError as ex :
             parser.error(f"In {here()}: Invalid --endpoint-base-uri: {ex}")
+        
         endpoint_base_uri = endpoint_base_uri.rstrip("/")
     
     if args.flow_json :
         try :
             flow_json  = args.flow_json.read_text(encoding = "utf-8")
             definition = json.loads(flow_json)
+        
         except ( OSError, ValueError) as ex :
             parser.error(f"In {here()}: Cannot read Flow JSON: {ex}")
         
         if not isinstance( definition, dict) :
             parser.error(f"In {here()}: Flow JSON must contain an object")
         if (
+            ( args.create_draft                  ) and
             ( definition.get("data_api_version") ) and
             ( not args.endpoint_base_uri         )
         ) :
-            parser.error(f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri")
+            parser.error(
+                f"In {here()}: Endpoint-backed Flows require --endpoint-base-uri"
+            )
     
     registered = None
     try :
@@ -740,7 +762,7 @@ def main() -> None :
         waba_id         = operator["waba_id"]
         phone_number_id = operator["phone_number_id"]
         
-        if args.publish :
+        if not args.create_draft :
             matches = storage.get_active_flows_by_name( waba_id, args.flow_name)
             if len(matches) != 1 :
                 parser.error(
@@ -748,6 +770,8 @@ def main() -> None :
                     f"name in the selected WABA, found {len(matches)}"
                 )
             registered = matches[0]
+            if args.update :
+                storage.check_flow_registration( waba_id, registered)
         else :
             if storage.get_active_flow( waba_id, args.flow_key) :
                 parser.error(
@@ -760,9 +784,10 @@ def main() -> None :
     except ( PsycopgError, RuntimeError) as ex :
         raise SystemExit(
             f"In {here()}: Database preflight failed ({type(ex).__name__}). "
-            "Check the database connection, lookup permissions, and, for setup, "
-            "ENCRYPTION_KEY and SELECT/INSERT/UPDATE permissions for key provisioning. "
-            "No keys were provisioned and no Flow was created or published."
+            "Check the database connection and lookup permissions, "
+            "SELECT/INSERT/UPDATE permissions for the upserts, and, for key setup, "
+            "ENCRYPTION_KEY. No keys were provisioned and no Flow was created, "
+            "updated, or published."
         ) from ex
     
     flow_id           = registered["flow_id"] if registered else None
@@ -782,7 +807,7 @@ def main() -> None :
     handler_key       = registered["handler_key"] if registered else args.handler_key
     result            = { "waba_id" : waba_id }
     
-    if args.publish :
+    if not args.create_draft :
         response = httpx.get(
             f"{META_GRAPH_API_URL}/{flow_id}",
             headers = write_headers( content_type = False),
@@ -824,7 +849,45 @@ def main() -> None :
     if args.create_draft :
         result.update( provision_flow_waba( waba_id, [ phone_number_id ]) )
     
-    if args.flow_json :
+    if args.update :
+        if (
+            ( definition.get("data_api_version") ) and
+            ( not endpoint_uri                   )
+        ) :
+            parser.error(
+                f"In {here()}: This definition requires a data endpoint; "
+                "configure the existing Flow's endpoint in WhatsApp Manager first."
+            )
+        
+        response = httpx.post(
+            url     = f"{META_GRAPH_API_URL}/{flow_id}/assets",
+            headers = write_headers( content_type = False),
+            data    = {
+                "name"       : "flow.json",
+                "asset_type" : "FLOW_JSON",
+            },
+            files   = {
+                "file" : ( "flow.json", flow_json, "application/json" )
+            },
+            timeout = 30,
+        )
+        
+        updated = parse_graph_response(response)
+        if updated.get("success") is not True :
+            raise RuntimeError(
+                f"In {here()}: Meta did not confirm the JSON update for "
+                f"Flow with ID '{flow_id}': {json.dumps(updated)}"
+            )
+        
+        flow_status       = "DRAFT"
+        flow_json_version = definition.get( "version", "7.1")
+        data_api_version  = definition.get( "data_api_version", "3.0")
+        validation_errors = updated.get("validation_errors") or []
+        
+        print( f"Updated draft Flow {flow_id}", file = sys.stderr)
+    
+    elif args.create_draft :
+        
         headers = write_headers()
         payload = {
             "name"       : flow_name,

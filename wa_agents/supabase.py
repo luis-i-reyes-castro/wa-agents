@@ -1297,21 +1297,54 @@ class SyncSupabaseStorage :
             { "waba_id" : waba_id, "secret_key" : get_encryption_key() },
         )
     
+    def check_flow_registration(
+        self,
+        waba_id : str,
+        flow    : dict[ str, Any],
+    ) -> None :
+        """
+        Check Flow-upsert permissions using a saved registration without writing data.
+        """
+        with connect(
+            conninfo        = self.database_url,
+            connect_timeout = 10,
+            options         = "-c statement_timeout=10000",
+        ) as connection :
+            connection.execute(
+                "EXPLAIN " + SQL_UPSERT_FLOW,
+                { **flow, "waba_id" : waba_id },
+            )
+        
+        return
+    
     def upsert_flow(
         self,
+        waba_id           : str,
+        flow_key          : str,
+        flow_id           : str,
+        flow_name         : str,
+        handler_key       : str,
         *,
-        waba_id          : str,
-        flow_key         : str,
-        flow_id          : str,
-        flow_name        : str,
-        handler_key      : str,
-        flow_status      : str = "DRAFT",
-        flow_json_version: str = "7.1",
-        data_api_version : str = "3.0",
-        endpoint_uri     : str | None = None,
+        flow_status       : str = "DRAFT",
+        flow_json_version : str = "7.1",
+        data_api_version  : str = "3.0",
+        endpoint_uri      : str | None = None,
     ) -> dict[str, Any] | None :
         
-        return self._fetch_one( SQL_UPSERT_FLOW, locals())
+        return self._fetch_one(
+            SQL_UPSERT_FLOW,
+            {
+                "waba_id"           : waba_id,
+                "flow_key"          : flow_key,
+                "flow_id"           : flow_id,
+                "flow_name"         : flow_name,
+                "handler_key"       : handler_key,
+                "flow_status"       : flow_status,
+                "flow_json_version" : flow_json_version,
+                "data_api_version"  : data_api_version,
+                "endpoint_uri"      : endpoint_uri,
+            },
+        )
     
     def get_active_flow(
         self,
@@ -2452,21 +2485,53 @@ class AsyncSupabaseStorage :
             { "waba_id" : waba_id, "secret_key" : get_encryption_key() },
         )
     
+    async def check_flow_registration(
+        self,
+        waba_id : str,
+        flow    : dict[ str, Any],
+    ) -> None :
+        """
+        Check Flow-upsert permissions using a saved registration without writing data.
+        """
+        async with await AsyncConnection.connect(
+            conninfo        = self.database_url,
+            connect_timeout = 10,
+            options         = "-c statement_timeout=10000",
+        ) as connection :
+            await connection.execute(
+                "EXPLAIN " + SQL_UPSERT_FLOW,
+                { **flow, "waba_id" : waba_id },
+            )
+        
+        return
+    
     async def upsert_flow(
         self,
-        **params : Any,
+        waba_id           : str,
+        flow_key          : str,
+        flow_id           : str,
+        flow_name         : str,
+        handler_key       : str,
+        *,
+        flow_status       : str = "DRAFT",
+        flow_json_version : str = "7.1",
+        data_api_version  : str = "3.0",
+        endpoint_uri      : str | None = None,
     ) -> dict[str, Any] | None :
-        
-        defaults = {
-            "flow_status"       : "DRAFT",
-            "flow_json_version" : "7.1",
-            "data_api_version"  : "3.0",
-            "endpoint_uri"      : None,
-        }
         
         return await self._fetch_one(
             SQL_UPSERT_FLOW,
-            { **defaults, **params },
+            {
+                "waba_id"           : waba_id,
+                "flow_key"          : flow_key,
+                "flow_id"           : flow_id,
+                "flow_name"         : flow_name,
+                "handler_key"       : handler_key,
+                "flow_status"       : flow_status,
+                "flow_json_version" : flow_json_version,
+                "data_api_version"  : data_api_version,
+                "endpoint_uri"      : endpoint_uri,
+            },
         )
     
     async def get_active_flow(
