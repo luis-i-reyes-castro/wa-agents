@@ -75,6 +75,13 @@ The lease owner token travels with the `HandlerJob`. Handler instances use that
 token to renew or release the lease; a different worker or stale job cannot take
 over an unexpired lease.
 
+Lease release uses an owner-token-checked `DELETE` from `wa_agents.case_handler_contact_leases`.
+The runtime **worker** role **needs DELETE** on this table in addition to SELECT, INSERT, and UPDATE; this removes temporary ownership metadata, not conversation history.
+If that privilege is missing, message ingestion can commit successfully before release fails, leaving subsequent messages blocked until the 90-second lease expires.
+Repeated ingestion gaps near 90 seconds should prompt a check of worker logs for lease-table permission errors and of the deployed role's effective grants.
+Reducing polling intervals or burst-score delays does not fix an unreleased lease.
+Administrative conversation-reset privileges are separate from this normal runtime requirement.
+
 ## Message Ingestion
 
 For every claimed queue row, the worker:
