@@ -26,6 +26,12 @@ The default endpoint path is `/flows/{waba_id}`.
 It is separate from the application's normal WhatsApp webhook path.
 The endpoint can be configured after draft creation, but it must pass Meta's health check before publication.
 The listener needs `ENCRYPTION_KEY` even though the worker serves that endpoint: the listener encrypts completion data before enqueueing the final Flow reply.
+Completion webhooks themselves are ordinary JSON over HTTPS; RSA decryption applies to the worker's separate Flow data endpoint.
+
+The CLI loads dotenv from its working directory or an ancestor without overriding existing environment values.
+Use the target application's configuration, not a library checkout's development `.env` or another application's key.
+When relying on a consumer repository's `.env`, verify that file exists, run from that repository, and prefix the CLI command with `env -u ENCRYPTION_KEY -u WA_TOKEN` to avoid stale exported credentials.
+Keep an explicitly selected database URL exported so dotenv does not replace it.
 
 ## 2. Provision Keys and Create the Draft
 
