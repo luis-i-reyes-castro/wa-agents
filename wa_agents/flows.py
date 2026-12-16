@@ -622,11 +622,11 @@ def provision_flow_waba(
 
 def main() -> None :
     """
-    Create, update, or publish a registered Flow
+    Create, update, publish, or download a registered Flow
     """
     
     parser = argparse.ArgumentParser(
-        description = "Create a WhatsApp Flow draft, or update and publish it by name",
+        description = "Create a Flow draft, or update, publish, or download a Flow by name",
     )
     mode = parser.add_mutually_exclusive_group(required = True)
     mode.add_argument(
@@ -644,6 +644,16 @@ def main() -> None :
         action = "store_true",
         help   = "Replace a registered Flow's JSON and attempt republication",
     )
+    mode.add_argument(
+        "--download",
+        action = "store_true",
+        help   = "Download a registered Flow's current JSON without changing it",
+    )
+    parser.add_argument(
+        "--output",
+        type = Path,
+        help = "Download destination (default: JSON to stdout); only with --download",
+    )
     parser.add_argument(
         "--display-phone-number",
         required = True,
@@ -660,7 +670,7 @@ def main() -> None :
     )
     parser.add_argument(
         "--flow-name",
-        help = "Required for publish/update; draft creation uses --handler-key",
+        help = "Required for publish/update/download; creation uses --handler-key",
     )
     parser.add_argument(
         "--flow-category",
@@ -676,6 +686,12 @@ def main() -> None :
     )
     args = parser.parse_args()
     
+    if (
+        ( args.output       ) and
+        ( not args.download )
+    ) :
+        parser.error(f"In {here()}: --output requires --download")
+    
     if args.create_draft :
         if not args.handler_key :
             parser.error(
@@ -690,7 +706,13 @@ def main() -> None :
         args.flow_name = args.handler_key
     
     else :
-        operation = "--update" if args.update else "--publish"
+        operation = (
+            "--download"
+            if args.download else
+            "--update"
+            if args.update   else
+            "--publish"
+        )
         
         if not args.flow_name :
             parser.error(f"In {here()}: {operation} requires --flow-name")
@@ -699,7 +721,7 @@ def main() -> None :
             parser.error(f"In {here()}: --update requires --flow-json")
         
         if any([
-            args.flow_json if args.publish else None,
+            args.flow_json if not args.update else None,
             args.handler_key,
             args.flow_category,
             args.endpoint_base_uri,
@@ -843,6 +865,73 @@ def main() -> None :
     elif endpoint_base_uri :
         endpoint_uri = f"{endpoint_base_uri}/flows/{waba_id}"
         result["endpoint_uri"] = endpoint_uri
+    
+    if args.download :
+        response = httpx.get(
+            f"{META_GRAPH_API_URL}/{flow_id}/assets",
+            headers = write_headers( content_type = False),
+            timeout = 30,
+        )
+        assets = parse_graph_response(response).get( "data", [])
+        
+        definitions = [
+            asset for asset in assets if asset.get("asset_type") == "FLOW_JSON"
+        ]
+        if len(definitions) != 1 :
+            raise RuntimeError(
+                f"In {here()}: Expected one FLOW_JSON asset, found {len(definitions)}"
+            )
+        
+        download_url = definitions[0].get("download_url")
+        if not download_url :
+            raise RuntimeError(
+                f"In {here()}: Meta did not return an asset download URL"
+            )
+        
+        # The signed CDN URL does not need the Graph API bearer token.
+        try :
+            response = httpx.get(
+                url              = download_url,
+                follow_redirects = True,
+                timeout          = 30,
+            )
+        except httpx.RequestError as ex :
+            raise SystemExit(
+                f"In {here()}: Flow JSON download failed ({type(ex).__name__})"
+            ) from None
+        
+        if not response.is_success :
+            raise RuntimeError(
+                f"In {here()}: Flow JSON download returned HTTP {response.status_code}"
+            )
+        
+        try :
+            definition = response.json()
+        except ValueError as ex :
+            raise RuntimeError(
+                f"In {here()}: Downloaded asset is not valid JSON"
+            ) from ex
+        
+        if not isinstance( definition, dict) :
+            raise RuntimeError(
+                f"In {here()}: Downloaded Flow JSON must contain an object"
+            )
+        
+        content = json.dumps( definition, ensure_ascii = False, indent = 2) + "\n"
+        if args.output :
+            try :
+                args.output.write_text( content, encoding = "utf-8")
+            except OSError as ex :
+                parser.error(f"In {here()}: Cannot write downloaded Flow JSON: {ex}")
+        else :
+            sys.stdout.write(content)
+        
+        print(
+            f"Downloaded Flow '{flow_name}' ({flow_status}) to {args.output or 'stdout'}",
+            file = sys.stderr,
+        )
+        
+        return
     
     if endpoint_uri :
         print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)

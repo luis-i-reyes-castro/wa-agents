@@ -1021,6 +1021,19 @@ It reuses the existing keys, handler, and endpoint URI, uploads the JSON, regist
 Fix validation errors by rerunning `--update` with corrected JSON; after endpoint or publication failures, resume with `--publish`.
 See [updating an existing Flow](docs/flow_setup.md#5-update-an-existing-flow) for details.
 
+To download the current draft or published JSON for comparison with your local definition:
+```bash
+python -m wa_agents.flows \
+  --download \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler \
+  --output support-handler.remote.json
+```
+
+`--download` uses the existing database registration to resolve the Flow, then fetches its current JSON from Meta without changing either service.
+Omit `--output` to emit JSON to stdout; status information goes to stderr.
+See [downloading and comparing definitions](docs/flow_setup.md#6-download-and-compare-the-current-definition) for a comparison that ignores formatting and object-key ordering.
+
 Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
 Decrypted endpoint payloads, application state, and responses are encrypted at rest.
 The endpoint returns HTTP 421 for transport decryption failures and HTTP 432 for invalid, expired, or superseded sessions.

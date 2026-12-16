@@ -563,6 +563,10 @@ def test_cli_rejects_missing_or_ambiguous_lookup( cli, lookup, count) -> None :
         [],
         [ "--create-draft", "--publish" ],
         [ "--update", "--publish" ],
+        [ "--download", "--publish" ],
+        [ "--download" ],
+        [ "--download", "--flow-name", "support", "--flow-json", "support.json" ],
+        [ "--publish", "--flow-name", "support", "--output", "remote.json" ],
         [ "--update" ],
         [ "--update", "--flow-name", "support" ],
         [ "--update", "--flow-json", "support.json" ],
@@ -593,6 +597,140 @@ def test_cli_rejects_invalid_modes_before_io( cli, arguments) -> None :
     provision.assert_not_called()
     post.assert_not_called()
     flows.httpx.get.assert_not_called()
+
+
+@pytest.fixture
+def download_cli( cli) :
+    
+    sys.argv[:] = [
+        "flows", "--download", "--display-phone-number", "593000000000",
+        "--flow-name", "support",
+    ]
+    responses = [
+        httpx.Response(200, json = {
+            "name" : "support", "status" : "PUBLISHED",
+            "whatsapp_business_account" : { "id" : "123" },
+        }),
+        httpx.Response(200, json = {
+            "data" : [{
+                "name" : "flow.json", "asset_type" : "FLOW_JSON",
+                "download_url" : "https://cdn.example.com/flow.json?signed=secret",
+            }],
+        }),
+        httpx.Response(200, json = {
+            "version" : "7.3", "screens" : [{ "id" : "WELCOME", "title" : "Más" }],
+        }),
+    ]
+    flows.httpx.get.side_effect = responses
+    
+    return cli, responses
+
+
+@pytest.mark.parametrize( "status", [ "DRAFT", "PUBLISHED" ])
+@pytest.mark.parametrize( "save_file", [ False, True ])
+def test_cli_downloads_current_json_without_mutations(
+    download_cli, capsys, status, save_file,
+) -> None :
+    
+    (path, provision, post), responses = download_cli
+    metadata = responses[0].json()
+    metadata.update( status = status, validation_errors = [{ "message" : "Old error" }])
+    responses[0] = httpx.Response( 200, json = metadata)
+    destination = path.with_name("downloaded.json")
+    if save_file :
+        sys.argv.extend([ "--output", str(destination) ])
+    storage = flows.SyncSupabaseStorage.return_value
+    events = Mock()
+    events.attach_mock( storage.get_wa_operator_by_display, "phone")
+    events.attach_mock( storage.get_active_flows_by_name, "lookup")
+    events.attach_mock( flows.httpx.get, "get")
+    flows.main()
+    
+    assert [ call[0] for call in events.mock_calls ] == [
+        "phone", "lookup", "get", "get", "get",
+    ]
+    calls = flows.httpx.get.call_args_list
+    assert calls[1].args == ( f"{flows.META_GRAPH_API_URL}/456/assets", )
+    assert calls[1].kwargs["headers"]["Authorization"] == "Bearer test-token"
+    assert calls[2].args == ( "https://cdn.example.com/flow.json?signed=secret", )
+    assert "headers" not in calls[2].kwargs
+    assert calls[2].kwargs["follow_redirects"] is True
+    output = capsys.readouterr()
+    content = destination.read_text(encoding = "utf-8") if save_file else output.out
+    assert json.loads(content) == responses[2].json()
+    assert "Más" in content
+    assert status in output.err
+    assert "signed=secret" not in output.err
+    if save_file :
+        assert not output.out
+    assert json.loads(path.read_text())["version"] == "7.1"
+    post.assert_not_called()
+    provision.assert_not_called()
+    storage.upsert_flow.assert_not_called()
+    storage.check_flow_registration.assert_not_called()
+    storage.check_flow_waba_provisioning.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure", [ "missing", "ambiguous", "database", "ownership" ],
+)
+def test_cli_download_stops_before_assets_on_lookup_failure(
+    download_cli, failure,
+) -> None :
+    
+    _cli, responses = download_cli
+    storage = flows.SyncSupabaseStorage.return_value
+    if failure in { "missing", "ambiguous" } :
+        storage.get_active_flows_by_name.return_value *= 0 if failure == "missing" else 2
+    elif failure == "database" :
+        storage.get_wa_operator_by_display.side_effect = InvalidPassword("denied")
+    else :
+        metadata = responses[0].json()
+        metadata["whatsapp_business_account"] = { "id" : "999" }
+        responses[0] = httpx.Response( 200, json = metadata)
+    with pytest.raises(SystemExit) :
+        flows.main()
+    assert flows.httpx.get.call_count == ( 1 if failure == "ownership" else 0 )
+    storage.upsert_flow.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ "assets-api", "missing", "ambiguous", "url", "http", "timeout", "json", "object" ],
+)
+def test_cli_download_failure_preserves_existing_file(
+    download_cli, failure, capsys,
+) -> None :
+    
+    (path, provision, post), responses = download_cli
+    original = path.read_bytes()
+    sys.argv.extend([ "--output", str(path) ])
+    if failure == "assets-api" :
+        responses[1] = httpx.Response(403, json = { "error" : { "message" : "Denied" } })
+    elif failure in { "missing", "ambiguous", "url" } :
+        assets = responses[1].json()
+        if failure == "url" :
+            del assets["data"][0]["download_url"]
+        else :
+            assets["data"] *= 0 if failure == "missing" else 2
+        responses[1] = httpx.Response( 200, json = assets)
+    elif failure == "http" :
+        responses[2] = httpx.Response(403)
+    elif failure == "timeout" :
+        responses[2] = httpx.ReadTimeout("signed=secret")
+    elif failure == "json" :
+        responses[2] = httpx.Response( 200, text = "invalid JSON")
+    else :
+        responses[2] = httpx.Response( 200, json = [])
+    error_type = SystemExit if failure == "timeout" else RuntimeError
+    with pytest.raises(error_type) as error :
+        flows.main()
+    assert "signed=secret" not in str(error.value)
+    assert path.read_bytes() == original
+    assert not capsys.readouterr().out
+    post.assert_not_called()
+    provision.assert_not_called()
+    flows.SyncSupabaseStorage.return_value.upsert_flow.assert_not_called()
 
 
 @pytest.fixture

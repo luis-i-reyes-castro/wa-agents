@@ -133,3 +133,31 @@ An upload rejected by Meta stops the command without creating a replacement Flow
 Validation errors stop publication; correct the JSON and rerun `--update`.
 If upload succeeds but endpoint checks or publication fail, fix the reported issue and use `--publish` with the same name to resume without uploading the file again.
 An endpoint failure retains the existing convention of `publication_pending: true` and exit status 0; check the reported Flow status.
+
+## 6. Download and Compare the Current Definition
+
+Download the JSON currently attached to a registered draft or published Flow:
+```bash
+python -m wa_agents.flows \
+  --download \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler \
+  --output support-handler.remote.json
+```
+
+The command checks database connectivity and resolves the Flow by name using the existing storage lookups, then verifies its WABA and status with Meta.
+It calls `GET /<FLOW_ID>/assets` and fetches the `FLOW_JSON` asset's `download_url`, as described in the [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi).
+The download does not change the Flow, keys, or database registration and does not require database write permissions.
+It works even when the draft has validation errors.
+The asset is saved as UTF-8 JSON with indentation; `--output` replaces the named file, so use a separate filename to preserve your local definition.
+Omit `--output` to print only the JSON to stdout; the Flow name and current status are reported on stderr.
+
+Compare the downloaded definition with your repository file, ignoring indentation and object-key ordering:
+```bash
+diff -u \
+  <(python -m json.tool --sort-keys support-handler.json) \
+  <(python -m json.tool --sort-keys support-handler.remote.json)
+```
+
+This comparison command uses Bash process substitution and preserves array ordering.
+It prints no differences and exits with status 0 when the normalized definitions match.
