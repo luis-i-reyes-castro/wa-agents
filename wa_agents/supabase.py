@@ -243,6 +243,9 @@ SQL_GET_ACTIVE_FLOW                 = _load_sql("get_active_flow.sql")
 SQL_GET_ACTIVE_FLOWS_BY_NAME        = _load_sql("get_active_flows_by_name.sql")
 SQL_GET_BLOCKING_FLOW_SESSION       = _load_sql("get_blocking_flow_session.sql")
 SQL_GET_FLOW_EXCHANGE               = _load_sql("get_flow_exchange.sql")
+SQL_GET_LATEST_FLOW_ENDPOINT_AVAILABILITY = _load_sql(
+    "get_latest_flow_endpoint_availability.sql"
+)
 SQL_GET_FLOW_SESSION                = _load_sql("get_flow_session.sql")
 SQL_GET_FLOW_WABA                   = _load_sql("get_flow_waba.sql")
 SQL_GET_INBOUND_MESSAGE             = _load_sql("get_inbound_message.sql")
@@ -1565,6 +1568,20 @@ class SyncSupabaseStorage :
             },
         )
     
+    def get_latest_flow_endpoint_availability(
+        self,
+        waba_id : str,
+        flow_id : str,
+    ) -> dict[str, Any] | None :
+        """
+        Return the last matching availability notification from the webhook audit.
+        Returns None when no matching payload has been received.
+        """
+        return self._fetch_one(
+            SQL_GET_LATEST_FLOW_ENDPOINT_AVAILABILITY,
+            { "waba_id" : waba_id, "flow_id" : flow_id },
+        )
+    
     def insert_flow_event(
         self,
         *,
@@ -2751,6 +2768,20 @@ class AsyncSupabaseStorage :
                 "completion_data"    : _canonical_json(completion_data),
                 "secret_key"         : get_encryption_key(),
             },
+        )
+    
+    async def get_latest_flow_endpoint_availability(
+        self,
+        waba_id : str,
+        flow_id : str,
+    ) -> dict[str, Any] | None :
+        """
+        Return the last matching availability notification from the webhook audit.
+        Returns None when no matching payload has been received.
+        """
+        return await self._fetch_one(
+            SQL_GET_LATEST_FLOW_ENDPOINT_AVAILABILITY,
+            { "waba_id" : waba_id, "flow_id" : flow_id },
         )
     
     async def insert_flow_event(

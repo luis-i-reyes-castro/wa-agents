@@ -2,7 +2,7 @@
 -- This permanently deletes all database state associated with matching WhatsApp
 -- contacts while preserving the contacts and both case-handler route tables.
 --
--- Replace the contact placeholder and set DISPLAY_PHONE_NUMBER to one business
+-- Replace the contact placeholder and set BUSINESS_DISPLAY_PHONE_NUMBER to one business
 -- display phone number or `all` before running this script manually in the
 -- Supabase SQL editor.
 --
@@ -29,10 +29,10 @@
 
 DO $$
 DECLARE
-  v_display_phone_number wa_agents.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
-  v_contact_identifier   wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
-  v_contacts             BIGINT[];
-  v_matching_contacts    BIGINT;
+  v_business_phone_number wa_agents.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
+  v_contact_identifier    wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
+  v_contacts              BIGINT[];
+  v_matching_contacts     BIGINT;
 BEGIN
   SELECT
     array_agg(contact.id ORDER BY contact.id),
@@ -46,8 +46,8 @@ BEGIN
     wa_agents.api_phone_numbers AS phone ON phone.id = contact.phone_number
   WHERE
     (
-      ( v_display_phone_number     = 'all'                  ) OR
-      ( phone.display_phone_number = v_display_phone_number )
+      ( v_business_phone_number    = 'all'                   ) OR
+      ( phone.display_phone_number = v_business_phone_number )
     ) AND
     (
       ( contact.wa_id   = v_contact_identifier ) OR
@@ -59,8 +59,8 @@ BEGIN
   END IF;
   
   IF
-    ( v_display_phone_number <> 'all' ) AND
-    ( v_matching_contacts <> 1 )
+    ( v_business_phone_number <> 'all' ) AND
+    ( v_matching_contacts     <> 1     )
   THEN
     RAISE EXCEPTION
       'Expected to find one contact, found %',

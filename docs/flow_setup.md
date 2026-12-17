@@ -90,8 +90,10 @@ A Flow created outside this CLI must first be registered through the existing st
 It neither creates another draft nor generates keys; it uses the shared database to upsert the registration.
 If the Flow is already published, it saves that status, reports `PUBLISHED`, and returns without republishing.
 
-This mode probes endpoint reachability, requests publication, and updates the saved status to `PUBLISHED` on success.
-An unavailable endpoint or failed endpoint health check preserves the draft and prints `publication_pending: true` with setup instructions, exiting with status 0.
+This mode requests publication directly through Meta and updates the saved status to `PUBLISHED` on success.
+Meta checks endpoint availability from its own network; `--publish` and `--update` do not make a direct request to the Flow endpoint.
+A local DNS or connectivity failure reaching that endpoint therefore cannot prevent a publication attempt, provided the CLI can reach the database and Graph API.
+An endpoint failure reported by Meta during publication preserves the draft and prints `publication_pending: true` with setup instructions, exiting with status 0.
 Other publication failures report the available Meta error details.
 Fix the reported issue and rerun `--publish`; do not recreate the draft or provision another key pair.
 
@@ -111,6 +113,45 @@ The listener's `/healthz` checks database access only and can pass even when its
 Flow lifecycle webhooks are audit events and do not create or update that registration automatically.
 For repeatable testing without deleting keys or definitions, use the [contact reset guidance](flow_lessons_learned.md#preserve-configuration-when-resetting-test-state).
 
+### Check Health Without Publishing
+
+Run the following after configuring the endpoint, or when diagnosing an existing Flow:
+```bash
+python -m wa_agents.flows \
+  --health-check \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler
+```
+
+The command first resolves the selected phone and Flow through the shared database using the existing storage wrappers.
+It requests Meta's `health_status.phone_number(PHONE_NUMBER_ID)` and validation errors, including when the Flow is blocked, throttled, or deprecated.
+For an endpoint-backed Flow, it retrieves the selected phone's public key from Meta, checks its signature status, sends an RSA/AES-encrypted `ping`, and requires a decryptable response with `data.status = "active"`.
+These checks follow Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) and [endpoint protocol](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/implementingyourflowendpoint).
+The CLI needs database read access and `WA_TOKEN`; it does not read the private key or require a local `ENCRYPTION_KEY` for this operation.
+The endpoint still needs its shared database credentials and `ENCRYPTION_KEY` to process the ping.
+The CLI does not publish, change the definition or registration, or rotate keys; the endpoint may record the ping in its exchange audit.
+The direct ping is unsigned, so an endpoint enforcing Meta's `X-Hub-Signature-256` header will reject it; use WhatsApp Manager's health check for that configuration.
+
+JSON on stdout separates `local_endpoint_health` and `meta_endpoint_health`, retains Meta's full `health_status` and `validation_errors`, and includes an overall `healthy` flag.
+The terminal summary labels both results separately.
+The local result comes from the encrypted ping; the Meta result is derived from the health response and Flow status, not from a new on-demand ping initiated by Meta.
+Local success does not override Meta's endpoint failure, and a local DNS or connection failure does not override Meta's available status.
+When the Meta health query fails, its result is `unknown`; the CLI still attempts a local ping using the endpoint URI saved in the database, provided it can retrieve the phone's public key.
+If the public key cannot be retrieved or verified, the local result is also `unknown` because the endpoint could not be tested.
+Exit status is 0 only when Meta reports `AVAILABLE`, the Flow has no validation errors and is draft or published, and any required endpoint responds correctly.
+Limited, blocked, failed, and unknown results exit with status 1.
+A failed direct ping describes connectivity from the CLI machine; it does not establish that Meta cannot reach the endpoint and does not gate `--publish` or `--update`.
+For a static Flow without `data_api_version` or an endpoint URI, both endpoint results are `not_required`.
+A Flow that declares a data API but has no endpoint URI reports `not_configured`; explicit endpoint errors from Meta are reported as `unavailable`.
+
+Only when Meta reports endpoint unavailability does `last_availability_webhook` report the latest matching `ENDPOINT_AVAILABILITY` notification from `api_inbound_payloads`, with its payload ID, receipt timestamp, and event fields such as `message`, `availability`, `threshold`, and `alert_state`.
+This includes endpoint-related Flow health errors and the endpoint-monitoring states `BLOCKED` or `THROTTLED`.
+A local-only failure, failed Meta API request, or unrelated account/app restriction does not trigger the webhook lookup.
+This is a notification delivered to the listener's webhook, not a request received by the Flow endpoint.
+The lookup is scoped to the selected WABA and Flow and reads the raw webhook audit even if normalization failed or normalized Flow-event rows were deleted.
+The latest notification may describe recovery (`DEACTIVATED`); it is historical evidence and may predate the current failure.
+If none exists, the field is `null`; a database lookup failure is reported separately without hiding the failed health check.
+
 ## 5. Update an Existing Flow
 
 To replace the JSON definition of a registered draft or published Flow, run:
@@ -124,14 +165,14 @@ python -m wa_agents.flows \
 
 The command checks the local JSON, resolves the active Flow by name within the selected phone's WABA, and checks database connectivity and the Flow upsert's SELECT/INSERT/UPDATE permissions before any Meta request.
 The permission check uses `EXPLAIN` without writing data; runtime constraints, row-level policies, or a later connection failure can still prevent persistence.
-It verifies the Flow's WABA and current status with Meta, uploads the JSON to the existing Flow's `/assets` endpoint, saves the updated registration as `DRAFT`, and attempts publication using the same endpoint checks as `--publish`.
+It verifies the Flow's WABA and current status with Meta, uploads the JSON to the existing Flow's `/assets` endpoint, saves the updated registration as `DRAFT`, and requests publication through Meta in the same way as `--publish`.
 The Flow ID, application `flow_key`, handler, endpoint URI, and encryption keys are reused; do not supply creation-only options.
 If the new definition declares `data_api_version`, the existing Meta Flow must already have an endpoint URI configured.
 
 Meta supports editing newer published Flows under the same ID, and editing returns the Flow to `DRAFT` until it is published again; see the [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) and [Meta changelog](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/changelog/).
 An upload rejected by Meta stops the command without creating a replacement Flow.
 Validation errors stop publication; correct the JSON and rerun `--update`.
-If upload succeeds but endpoint checks or publication fail, fix the reported issue and use `--publish` with the same name to resume without uploading the file again.
+If upload succeeds but publication fails, fix the reported issue and use `--publish` with the same name to resume without uploading the file again.
 An endpoint failure retains the existing convention of `publication_pending: true` and exit status 0; check the reported Flow status.
 
 ## 6. Download and Compare the Current Definition
@@ -149,10 +190,29 @@ The command checks database connectivity and resolves the Flow by name using the
 It calls `GET /<FLOW_ID>/assets` and fetches the `FLOW_JSON` asset's `download_url`, as described in the [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi).
 The download does not change the Flow, keys, or database registration and does not require database write permissions.
 It works even when the draft has validation errors.
-The asset is saved as UTF-8 JSON with indentation; `--output` replaces the named file, so use a separate filename to preserve your local definition.
+The command validates the downloaded JSON, then saves the asset bytes unchanged, preserving the uploaded indentation, inline objects and arrays, Unicode encoding, and line endings.
+`--output` replaces the named file, so use a separate filename to preserve your local definition.
 Omit `--output` to print only the JSON to stdout; the Flow name and current status are reported on stderr.
 
-Compare the downloaded definition with your repository file, ignoring indentation and object-key ordering:
+To compare the remote definition directly with your repository file:
+```bash
+python -m wa_agents.flows \
+  --compare \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler \
+  --flow-json support-handler.json
+```
+
+`--compare` validates the local file before database or network access, then uses the same database lookup and download path as `--download`.
+It first checks the original bytes, including whitespace and line endings, and reports `Files are identical byte-by-byte.` when they match.
+Otherwise it compares the canonical representations using the existing `canonical_flow_json()` serializer: compact UTF-8 JSON with sorted object keys and unescaped Unicode.
+This ignores whitespace, object-key ordering, and equivalent Unicode escapes while preserving array order and value types.
+It reports either that the canonical JSON representations are identical or that they differ.
+Both matching outcomes return exit status 0; different canonical representations return 1.
+Invalid input and database or download failures stop with an error instead of reporting a comparison result.
+The command does not write a download, change the local file, update the database, publish the Flow, or rotate keys; `--output` is accepted only with `--download`.
+
+For a line-by-line diff of two files already on disk, ignoring indentation and object-key ordering:
 ```bash
 diff -u \
   <(python -m json.tool --sort-keys support-handler.json) \

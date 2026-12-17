@@ -41,9 +41,9 @@ After configuring the endpoint, use **WhatsApp Manager → Flows → Your flow �
 The name lookup is scoped to the selected phone's WABA and rejects missing or ambiguous matches.
 
 Draft creation exits with status 0 and prints `flow_status: "DRAFT"` plus `publication_pending: true` on stdout, with next-step instructions on stderr.
-If `--publish` encounters an unavailable endpoint or failed endpoint health check, it also exits with status 0 and reports the pending status followed by setup instructions on stdout.
+If Meta rejects `--publish` because of endpoint availability or health, it also exits with status 0 and reports the pending status followed by setup instructions on stdout.
 Check the reported status rather than treating exit status 0 as proof of publication.
-The CLI registers drafts in `api_flows` before endpoint checks and publication, then updates their status after confirmed publication.
+The CLI registers drafts in `api_flows` before requesting publication, then updates their status after confirmed publication.
 If publication happens in WhatsApp Manager, rerun the `--publish` command to synchronize the application's registration.
 
 ## Flow Screens Can Work While Completion Fails
@@ -92,7 +92,10 @@ The response format helps identify which layer rejected the request:
 - Encrypted HTTP `200`: the endpoint decrypted and processed the request; confirm the recorded result in `api_flow_data_exchanges`.
 
 A wrong or missing FastAPI route normally produces FastAPI's JSON `404`, rather than nginx's HTML `403`.
-The CLI's malformed-JSON probe checks route reachability only; Meta's encrypted health check verifies the key pair and endpoint together.
+`--health-check` sends an encrypted ping from the CLI machine; its result depends on that machine's DNS, routing, and HTTPS connectivity.
+Meta may reach the endpoint successfully even when local DNS cannot resolve it.
+The former malformed-JSON probe incorrectly prevented publication when local access failed, before Meta received a publish request.
+`--publish` and `--update` now request publication directly through Meta and rely on Meta's endpoint checks; local endpoint reachability is not a prerequisite.
 
 ## Deploy the Flow Route Separately from the Webhook Route
 

@@ -4,7 +4,7 @@
 -- their routes. Retired registrations are left untouched. Requires
 -- registration_status from 20261030_phone_registrations.sql.
 --
--- Replace DISPLAY_PHONE_NUMBER before running this script manually in the
+-- Replace BUSINESS_DISPLAY_PHONE_NUMBER before running this script manually in the
 -- Supabase SQL editor.
 --
 -- Preserved:
@@ -30,9 +30,9 @@
 
 DO $$
 DECLARE
-  v_display_phone_number wa_agents.T_NO_WS_STR := '<DISPLAY_PHONE_NUMBER>';
-  v_contacts             BIGINT[];
-  v_matching_contacts    BIGINT;
+  v_business_phone_number wa_agents.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
+  v_contacts              BIGINT[];
+  v_matching_contacts     BIGINT;
 BEGIN
   IF (
     SELECT
@@ -40,12 +40,12 @@ BEGIN
     FROM
       wa_agents.api_phone_numbers AS phone
     WHERE
-      ( phone.display_phone_number = v_display_phone_number ) AND
-      ( phone.registration_status  = 'active'               )
+      ( phone.display_phone_number = v_business_phone_number ) AND
+      ( phone.registration_status  = 'active'                )
   ) <> 1 THEN
     RAISE EXCEPTION
       'Expected one active registration for phone number %, found otherwise',
-      v_display_phone_number;
+      v_business_phone_number;
   END IF;
   
   SELECT
@@ -59,13 +59,13 @@ BEGIN
   JOIN
     wa_agents.api_phone_numbers AS phone ON phone.id = contact.phone_number
   WHERE
-    ( phone.display_phone_number = v_display_phone_number ) AND
-    ( phone.registration_status  = 'active'              );
+    ( phone.display_phone_number = v_business_phone_number ) AND
+    ( phone.registration_status  = 'active'                );
   
   IF v_matching_contacts = 0 THEN
     RAISE EXCEPTION
       'Expected to find at least one contact for phone number %, found none',
-      v_display_phone_number;
+      v_business_phone_number;
   END IF;
   
   DELETE FROM wa_agents.case_handler_notifications

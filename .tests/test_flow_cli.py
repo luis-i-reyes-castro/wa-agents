@@ -4,6 +4,10 @@ import sys
 import httpx
 import pytest
 
+from datetime import (
+    UTC,
+    datetime,
+)
 from psycopg.errors import (
     InsufficientPrivilege,
     InvalidPassword,
@@ -35,6 +39,7 @@ def cli( monkeypatch, tmp_path) :
         { "flow_id" : "456", "flow_key" : "support", "handler_key" : "test-handler" },
     ]
     storage.upsert_flow.return_value = { "id" : 1 }
+    storage.get_latest_flow_endpoint_availability.return_value = None
     monkeypatch.setattr( flows, "SyncSupabaseStorage", Mock(return_value = storage))
     provision = Mock(return_value = { "waba_id" : "123", "provisioned_at" : "now" })
     post      = Mock()
@@ -289,7 +294,6 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
         },
     )
     post.side_effect = [
-        httpx.Response( 400, text = "Invalid JSON"),
         httpx.Response( 200, json = { "success" : True }),
     ]
     
@@ -297,8 +301,7 @@ def test_cli_resumes_existing_flow( cli, capsys, status) -> None :
     
     if status == "DRAFT" :
         provision.assert_not_called()
-        assert post.call_count == 2
-        assert post.call_args_list[0].args == ("https://example.com/flows/123",)
+        post.assert_called_once()
         assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
     else :
         provision.assert_not_called()
@@ -338,41 +341,46 @@ def test_cli_rejects_draft_from_another_waba( cli) -> None :
     post.assert_not_called()
 
 
-@pytest.mark.parametrize( "failure", [ 403, 404, 502, "timeout" ])
-def test_cli_publish_preserves_draft_when_endpoint_is_unavailable(
-    cli, capsys, failure,
+@pytest.mark.parametrize( "mode", [ "--publish", "--update" ])
+@pytest.mark.parametrize( "failure", [ "dns", "timeout", 403, 502 ])
+def test_cli_publication_does_not_require_local_endpoint_access(
+    update_cli, capsys, mode, failure,
 ) -> None :
     
-    _path, provision, post = cli
-    endpoint = "https://example.com/flows/123"
-    sys.argv[:] = [
-        "flows", "--publish", "--display-phone-number", "593000000000",
-        "--flow-name", "support_v2",
-    ]
-    flows.httpx.get.return_value = httpx.Response(200, json = {
-        "status"                    : "DRAFT",
-        "name"                      : "support_v2",
-        "endpoint_uri"              : endpoint,
-        "whatsapp_business_account" : { "id" : "123" },
-    })
-    post.side_effect = [
-        httpx.ConnectTimeout("Endpoint unavailable")
-        if failure == "timeout" else httpx.Response(failure)
-    ]
-    with pytest.raises(SystemExit) as error :
-        flows.main()
-    assert error.value.code == 0
-    provision.assert_not_called()
-    post.assert_called_once()
-    assert post.call_args.args == (endpoint,)
-    output = capsys.readouterr()
-    result, _ = json.JSONDecoder().raw_decode(output.out)
-    assert result["flow_status"] == "DRAFT"
-    assert result["publication_pending"] is True
-    assert "--publish --display-phone-number 593000000000 --flow-name" in output.out
+    _path, provision, post = update_cli
+    if mode == "--publish" :
+        sys.argv[:] = [
+            "flows", mode, "--display-phone-number", "593000000000",
+            "--flow-name", "support",
+        ]
+    draft = flows.httpx.get.return_value.json()
+    draft["status"] = "DRAFT"
+    flows.httpx.get.return_value = httpx.Response( 200, json = draft)
+    
+    def respond( url, **kwargs) :
+        if url == draft["endpoint_uri"] :
+            if failure == "dns" :
+                raise httpx.ConnectError("Name or service not known")
+            if failure == "timeout" :
+                raise httpx.ConnectTimeout("Endpoint unavailable")
+            return httpx.Response(failure)
+        assert url.startswith(flows.META_GRAPH_API_URL + "/")
+        return httpx.Response( 200, json = { "success" : True })
+    
+    post.side_effect = respond
+    flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["flow_status"] == "PUBLISHED"
+    assert post.call_count == ( 2 if mode == "--update" else 1 )
+    assert all(
+        call.kwargs["url"] != draft["endpoint_uri"] for call in post.call_args_list
+    )
+    assert post.call_args.kwargs["url"] == f"{flows.META_GRAPH_API_URL}/456/publish"
     registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
-    assert len(registrations) == 1
-    assert registrations[0].kwargs["flow_status"] == "DRAFT"
+    assert [ call.kwargs["flow_status"] for call in registrations ] == [
+        "DRAFT", "PUBLISHED",
+    ]
+    provision.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -416,13 +424,13 @@ def test_cli_distinguishes_endpoint_health_from_other_publication_failures(
     })
     if failure == "publish_timeout" :
         publish_failure = httpx.ReadTimeout("Graph publication timed out")
-    post.side_effect = [ httpx.Response( 400, text = "Invalid JSON"), publish_failure ]
+    post.side_effect = [ publish_failure ]
     
     with pytest.raises(SystemExit) :
         flows.main()
     
     provision.assert_not_called()
-    assert post.call_count == 2
+    post.assert_called_once()
     assert post.call_args.kwargs["url"].endswith("/456/publish")
     registrations = flows.SyncSupabaseStorage.return_value.upsert_flow.call_args_list
     assert len(registrations) == 1
@@ -617,9 +625,12 @@ def download_cli( cli) :
                 "download_url" : "https://cdn.example.com/flow.json?signed=secret",
             }],
         }),
-        httpx.Response(200, json = {
-            "version" : "7.3", "screens" : [{ "id" : "WELCOME", "title" : "Más" }],
-        }),
+        httpx.Response(200, content = (
+            '{\r\n'
+            '  "version": "7.3",\r\n'
+            '  "screens": [{"id": "WELCOME", "title": "Más"}]\r\n'
+            '}'
+        ).encode("utf-8")),
     ]
     flows.httpx.get.side_effect = responses
     
@@ -629,7 +640,7 @@ def download_cli( cli) :
 @pytest.mark.parametrize( "status", [ "DRAFT", "PUBLISHED" ])
 @pytest.mark.parametrize( "save_file", [ False, True ])
 def test_cli_downloads_current_json_without_mutations(
-    download_cli, capsys, status, save_file,
+    download_cli, capsysbinary, status, save_file,
 ) -> None :
     
     (path, provision, post), responses = download_cli
@@ -652,15 +663,16 @@ def test_cli_downloads_current_json_without_mutations(
     calls = flows.httpx.get.call_args_list
     assert calls[1].args == ( f"{flows.META_GRAPH_API_URL}/456/assets", )
     assert calls[1].kwargs["headers"]["Authorization"] == "Bearer test-token"
-    assert calls[2].args == ( "https://cdn.example.com/flow.json?signed=secret", )
+    assert calls[2].kwargs["url"] == "https://cdn.example.com/flow.json?signed=secret"
     assert "headers" not in calls[2].kwargs
     assert calls[2].kwargs["follow_redirects"] is True
-    output = capsys.readouterr()
-    content = destination.read_text(encoding = "utf-8") if save_file else output.out
+    output = capsysbinary.readouterr()
+    content = destination.read_bytes() if save_file else output.out
+    assert content == responses[2].content
     assert json.loads(content) == responses[2].json()
-    assert "Más" in content
-    assert status in output.err
-    assert "signed=secret" not in output.err
+    assert "Más".encode("utf-8") in content
+    assert status.encode("ascii") in output.err
+    assert b"signed=secret" not in output.err
     if save_file :
         assert not output.out
     assert json.loads(path.read_text())["version"] == "7.1"
@@ -759,7 +771,6 @@ def update_cli( cli) :
     })
     post.side_effect = [
         httpx.Response( 200, json = { "success" : True, "validation_errors" : [] }),
-        httpx.Response( 400, text = "Invalid JSON"),
         httpx.Response( 200, json = { "success" : True }),
     ]
     
@@ -784,7 +795,7 @@ def test_cli_updates_same_flow_and_republishes( update_cli, capsys, status) -> N
     flows.main()
     
     assert [ call[0] for call in events.mock_calls ] == [
-        "phone", "lookup", "check", "get", "post", "register", "post", "post", "register",
+        "phone", "lookup", "check", "get", "post", "register", "post", "register",
     ]
     storage.check_flow_registration.assert_called_once_with(
         "123", storage.get_active_flows_by_name.return_value[0],
@@ -863,12 +874,14 @@ def test_cli_update_upload_errors_stop_publication( update_cli, failure) -> None
         register.assert_not_called()
 
 
-def test_cli_update_preserves_draft_when_endpoint_fails( update_cli, capsys) -> None :
+def test_cli_update_preserves_draft_when_meta_rejects_endpoint( update_cli, capsys) -> None :
     
     _path, provision, post = update_cli
     post.side_effect = [
         httpx.Response( 200, json = { "success" : True }),
-        httpx.Response( 403, text = "Forbidden"),
+        httpx.Response(400, json = {
+            "error" : { "message" : "Endpoint health check failed" },
+        }),
     ]
     with pytest.raises(SystemExit) as error :
         flows.main()
@@ -956,3 +969,441 @@ def test_key_provisioning_requires_persistence( monkeypatch, capsys, failure) ->
     output = capsys.readouterr()
     assert not output.out
     assert not output.err
+
+
+@pytest.fixture
+def health_cli( cli) :
+    
+    sys.argv[:] = [
+        "flows", "--health-check", "--display-phone-number", "593000000000",
+        "--flow-name", "support",
+    ]
+    private_key, public_key, _fingerprint = flows.generate_flow_key_pair()
+    metadata = {
+        "name" : "support", "status" : "PUBLISHED",
+        "whatsapp_business_account" : { "id" : "123" },
+        "endpoint_uri" : "https://example.com/flows/123",
+        "data_api_version" : "3.0",
+        "health_status" : { "can_send_message" : "AVAILABLE", "entities" : [] },
+    }
+    keys = { "data" : [{
+        "business_public_key" : public_key,
+        "business_public_key_signature_status" : "VALID",
+    }] }
+    flows.httpx.get.side_effect = lambda *a, **kw: httpx.Response(
+        200, json = keys if "whatsapp_business_encryption" in a[0] else metadata,
+    )
+    
+    def endpoint( url, **kwargs) :
+        assert url == metadata["endpoint_uri"]
+        assert "headers" not in kwargs  # Never forward the Graph bearer token.
+        request, aes_key, iv = flows.decrypt_flow_request(
+            flows.WhatsApp_IB_Encrypted_FlowRequest.model_validate(kwargs["json"]),
+            private_key,
+        )
+        assert request.action == "ping"
+        assert request.version == "3.0"
+        return httpx.Response(200, text = flows.encrypt_flow_response(
+            { "data" : { "status" : "active" } }, aes_key, iv,
+        ))
+    
+    flows.httpx.post.side_effect = endpoint
+    return metadata, keys
+
+
+@pytest.mark.parametrize( "status", [ "DRAFT", "PUBLISHED" ])
+def test_cli_health_check_encrypted_round_trip( health_cli, capsys, status) -> None :
+    
+    metadata, _keys = health_cli
+    metadata["status"] = status
+    storage = flows.SyncSupabaseStorage.return_value
+    events = Mock()
+    events.attach_mock( storage.get_wa_operator_by_display, "phone")
+    events.attach_mock( storage.get_active_flows_by_name, "lookup")
+    events.attach_mock( flows.httpx.get, "get")
+    events.attach_mock( flows.httpx.post, "ping")
+    flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["healthy"] is True
+    assert result["local_endpoint_health"] == { "status" : "active" }
+    assert [ call[0] for call in events.mock_calls ] == [
+        "phone", "lookup", "get", "get", "ping",
+    ]
+    fields = flows.httpx.get.call_args_list[0].kwargs["params"]["fields"]
+    assert "health_status.phone_number(111)" in fields
+    storage.upsert_flow.assert_not_called()
+    storage.check_flow_registration.assert_not_called()
+    storage.check_flow_waba_provisioning.assert_not_called()
+    flows.provision_flow_waba.assert_not_called()
+    storage.get_latest_flow_endpoint_availability.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [
+    "BLOCKED", "THROTTLED", "DEPRECATED", "limited", "unknown", "validation",
+    "missing-key", "invalid-signature", "bad-key", "missing-endpoint",
+    "http", "timeout", "plaintext", "bad-tag", "inactive", "wrong-shape",
+])
+def test_cli_health_check_reports_failures( health_cli, capsys, failure) -> None :
+    
+    metadata, keys = health_cli
+    post = flows.httpx.post
+    if failure in { "BLOCKED", "THROTTLED", "DEPRECATED" } :
+        metadata["status"] = failure
+        metadata["health_status"]["can_send_message"] = "BLOCKED"
+    elif failure in { "limited", "unknown" } :
+        metadata["health_status"] = (
+            { "can_send_message" : "LIMITED" } if failure == "limited" else {}
+        )
+    elif failure == "validation" :
+        metadata["validation_errors"] = [{ "message" : "Invalid screen" }]
+    elif failure == "missing-key" :
+        keys["data"] = []
+    elif failure == "invalid-signature" :
+        keys["data"][0]["business_public_key_signature_status"] = "INVALID"
+    elif failure == "bad-key" :
+        keys["data"][0]["business_public_key"] = "not PEM"
+    elif failure == "missing-endpoint" :
+        del metadata["endpoint_uri"]
+    elif failure == "timeout" :
+        post.side_effect = httpx.ReadTimeout("sensitive-request-details")
+    elif failure in { "inactive", "wrong-shape" } :
+        # Use the real endpoint response function and change its logical response.
+        original = flows.encrypt_flow_response
+        with pytest.MonkeyPatch.context() as patch :
+            patch.setattr(flows, "encrypt_flow_response", lambda data, key, iv: original(
+                { "data" : { "status" : "inactive" } } if failure == "inactive" else [],
+                key, iv,
+            ))
+            with pytest.raises(SystemExit) as error :
+                flows.main()
+        assert error.value.code == 1
+        assert json.loads(capsys.readouterr().out)["healthy"] is False
+        return
+    else :
+        post.side_effect = None
+        post.return_value = httpx.Response(
+            503 if failure == "http" else 200,
+            text = "AAAA" if failure == "bad-tag" else '{"data":{"status":"active"}}',
+        )
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["healthy"] is False
+    assert "sensitive-request-details" not in output.out + output.err
+    flows.SyncSupabaseStorage.return_value.upsert_flow.assert_not_called()
+    flows.provision_flow_waba.assert_not_called()
+
+
+def test_cli_health_check_static_flow( health_cli, capsys) -> None :
+    
+    metadata, _keys = health_cli
+    del metadata["endpoint_uri"], metadata["data_api_version"]
+    flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["healthy"] is True
+    assert result["local_endpoint_health"]["status"] == "not_required"
+    flows.httpx.post.assert_not_called()
+    assert flows.httpx.get.call_count == 1
+
+
+@pytest.mark.parametrize( "failure", [ "database", "missing", "ambiguous" ])
+def test_cli_health_check_preflight( health_cli, failure) -> None :
+    
+    storage = flows.SyncSupabaseStorage.return_value
+    if failure == "database" :
+        storage.get_wa_operator_by_display.side_effect = InvalidPassword("denied")
+    else :
+        storage.get_active_flows_by_name.return_value *= 0 if failure == "missing" else 2
+    with pytest.raises(SystemExit) :
+        flows.main()
+    flows.httpx.get.assert_not_called()
+    flows.httpx.post.assert_not_called()
+
+
+@pytest.mark.parametrize( "lookup", [ "found", "missing", "denied" ])
+def test_cli_failed_health_reports_last_webhook( health_cli, capsys, lookup) -> None :
+    
+    metadata, _keys = health_cli
+    metadata["health_status"] = {
+        "can_send_message" : "BLOCKED",
+        "entities" : [{
+            "entity_type" : "FLOW", "id" : "456", "can_send_message" : "BLOCKED",
+            "errors" : [{ "error_description" : "endpoint_available: blocked" }],
+        }],
+    }
+    storage = flows.SyncSupabaseStorage.return_value
+    latest = storage.get_latest_flow_endpoint_availability
+    event = {
+        "event" : "ENDPOINT_AVAILABILITY", "flow_id" : "456",
+        "availability" : 100, "threshold" : 90, "alert_state" : "DEACTIVATED",
+        "message" : "Flow endpoint availability successfully recovered.",
+    }
+    if lookup == "found" :
+        latest.return_value = {
+            "payload_id" : 17,
+            "received_at" : datetime( 2026, 12, 17, tzinfo = UTC),
+            "event_data" : event,
+        }
+    elif lookup == "denied" :
+        latest.side_effect = InsufficientPrivilege("sensitive-db-details")
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 1
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    latest.assert_called_once_with( "123", "456")
+    assert "sensitive-db-details" not in output.out + output.err
+    if lookup == "found" :
+        assert result["last_availability_webhook"]["event_data"] == event
+        assert result["last_availability_webhook"]["received_at"] == (
+            "2026-12-17T00:00:00+00:00"
+        )
+        assert "historical" in output.err
+    elif lookup == "missing" :
+        assert result["last_availability_webhook"] is None
+        assert "No endpoint-availability webhook" in output.err
+    else :
+        assert "InsufficientPrivilege" in result["availability_webhook_error"]
+
+
+@pytest.mark.parametrize( "failure", [ "meta", "connection" ])
+def test_cli_health_check_api_failure_does_not_imply_endpoint_unavailability(
+    health_cli, capsys, failure,
+) -> None :
+    
+    flows.httpx.get.side_effect = (
+        flows.MetaGraphError("denied") if failure == "meta" else
+        httpx.ConnectError("sensitive-request-details")
+    )
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["healthy"] is False
+    assert result["local_endpoint_health"]["status"] == "unknown"
+    assert "Meta health lookup failed" in result["meta_health_error"]
+    assert "last_availability_webhook" not in result
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_latest_flow_endpoint_availability.assert_not_called()
+    flows.httpx.post.assert_not_called()
+
+
+@pytest.fixture
+def compare_cli( download_cli) :
+    
+    (path, _provision, _post), responses = download_cli
+    path.write_bytes(responses[2].content)
+    sys.argv[1] = "--compare"
+    sys.argv.extend([ "--flow-json", str(path) ])
+    return download_cli
+
+
+@pytest.mark.parametrize( "status", [ "DRAFT", "PUBLISHED" ])
+@pytest.mark.parametrize("difference", [
+    "none", "whitespace", "keys", "unicode", "value", "array-order", "type",
+])
+def test_cli_compare_reports_byte_canonical_or_content_match(
+    compare_cli, capsys, status, difference,
+) -> None :
+    
+    (path, provision, post), responses = compare_cli
+    metadata = responses[0].json()
+    metadata["status"] = status
+    responses[0] = httpx.Response( 200, json = metadata)
+    remote = responses[2].json()
+    if difference == "whitespace" :
+        path.write_text(json.dumps( remote, ensure_ascii = False, indent = 4) + "\n")
+    elif difference == "keys" :
+        local = { "screens" : remote["screens"], "version" : remote["version"] }
+        path.write_text(json.dumps(local))
+    elif difference == "unicode" :
+        path.write_text(json.dumps( remote, ensure_ascii = True))
+    elif difference == "value" :
+        remote["screens"][0]["title"] = "Changed title"
+        responses[2] = httpx.Response( 200, json = remote)
+    elif difference == "array-order" :
+        remote["screens"].append({ "id" : "SECOND" })
+        path.write_text(json.dumps(remote))
+        remote["screens"].reverse()
+        responses[2] = httpx.Response( 200, json = remote)
+    elif difference == "type" :
+        remote["screens"][0]["required"] = True
+        path.write_text(json.dumps(remote))
+        remote["screens"][0]["required"] = 1
+        responses[2] = httpx.Response( 200, json = remote)
+    original = path.read_bytes()
+    files_before = set(path.parent.iterdir())
+    
+    if difference in { "value", "array-order", "type" } :
+        with pytest.raises(SystemExit) as error :
+            flows.main()
+        assert error.value.code == 1
+        expected = "Files differ: their canonical JSON representations are different."
+    else :
+        flows.main()
+        expected = (
+            "Files are identical byte-by-byte." if difference == "none" else
+            "Files differ byte-by-byte, but their canonical JSON representations "
+            "are identical."
+        )
+    output = capsys.readouterr()
+    assert output.out.strip() == expected
+    assert path.read_bytes() == original
+    assert set(path.parent.iterdir()) == files_before
+    assert flows.httpx.get.call_count == 3
+    assert "headers" not in flows.httpx.get.call_args.kwargs
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.upsert_flow.assert_not_called()
+    storage.check_flow_registration.assert_not_called()
+    storage.check_flow_waba_provisioning.assert_not_called()
+    provision.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", [
+    "missing-argument", "missing-file", "invalid-json", "not-object", "output",
+])
+def test_cli_compare_rejects_invalid_input_before_io( compare_cli, failure) -> None :
+    
+    (path, provision, post), _responses = compare_cli
+    if failure == "missing-argument" :
+        del sys.argv[-2:]
+    elif failure == "missing-file" :
+        path.unlink()
+    elif failure == "invalid-json" :
+        path.write_text("{")
+    elif failure == "not-object" :
+        path.write_text("[]")
+    else :
+        sys.argv.extend([ "--output", str(path) ])
+    with pytest.raises(SystemExit) as error :
+        flows.main()
+    assert error.value.code == 2
+    flows.SyncSupabaseStorage.assert_not_called()
+    flows.httpx.get.assert_not_called()
+    provision.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize( "failure", [ "database", "http", "invalid-json" ])
+def test_cli_compare_does_not_report_a_match_when_lookup_fails(
+    compare_cli, failure, capsys,
+) -> None :
+    
+    (path, _provision, post), responses = compare_cli
+    original = path.read_bytes()
+    storage = flows.SyncSupabaseStorage.return_value
+    if failure == "database" :
+        storage.get_wa_operator_by_display.side_effect = InvalidPassword("denied")
+    elif failure == "http" :
+        responses[2] = httpx.Response(503)
+    else :
+        responses[2] = httpx.Response( 200, text = "{")
+    with pytest.raises( SystemExit if failure == "database" else RuntimeError) :
+        flows.main()
+    assert not capsys.readouterr().out
+    assert path.read_bytes() == original
+    storage.upsert_flow.assert_not_called()
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize( "local_available", [ False, True ])
+@pytest.mark.parametrize( "meta_available", [ False, True ])
+def test_cli_health_checks_report_each_network_separately(
+    health_cli, capsys, local_available, meta_available,
+) -> None :
+    
+    metadata, _keys = health_cli
+    if not meta_available :
+        metadata["health_status"] = {
+            "can_send_message" : "BLOCKED",
+            "entities" : [{
+                "entity_type" : "FLOW", "id" : "456", "can_send_message" : "BLOCKED",
+                "errors" : [{ "error_description" : "endpoint_available: blocked" }],
+            }],
+        }
+    if not local_available :
+        flows.httpx.post.side_effect = httpx.ConnectError("Local DNS lookup failed")
+    if local_available and meta_available :
+        flows.main()
+    else :
+        with pytest.raises(SystemExit) as error :
+            flows.main()
+        assert error.value.code == 1
+    output = capsys.readouterr()
+    result = json.loads(output.out)
+    assert result["local_endpoint_health"]["status"] == (
+        "active" if local_available else "failed"
+    )
+    assert result["meta_endpoint_health"]["status"] == (
+        "available" if meta_available else "unavailable"
+    )
+    assert "Local endpoint:" in output.err
+    assert "Meta endpoint:" in output.err
+    flows.httpx.post.assert_called_once()
+    lookup = flows.SyncSupabaseStorage.return_value.get_latest_flow_endpoint_availability
+    if meta_available :
+        lookup.assert_not_called()
+        assert "last_availability_webhook" not in result
+    else :
+        lookup.assert_called_once_with( "123", "456")
+        assert result["last_availability_webhook"] is None
+
+
+@pytest.mark.parametrize( "entity_type", [ "WABA", "BUSINESS", "APP", "FLOW" ])
+def test_cli_health_account_restrictions_do_not_fetch_availability_webhook(
+    health_cli, capsys, entity_type,
+) -> None :
+    
+    metadata, _keys = health_cli
+    metadata["health_status"] = {
+        "can_send_message" : "BLOCKED",
+        "entities" : [{
+            "entity_type" : entity_type, "can_send_message" : "BLOCKED",
+            "errors" : [{ "error_description" : "app_check: connect an app" }],
+        }],
+    }
+    with pytest.raises(SystemExit) :
+        flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_endpoint_health"]["status"] == "active"
+    assert result["meta_endpoint_health"]["status"] == "unknown"
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_latest_flow_endpoint_availability.assert_not_called()
+
+
+def test_cli_health_reports_missing_endpoint_on_both_checks( health_cli, capsys) -> None :
+    
+    metadata, _keys = health_cli
+    del metadata["endpoint_uri"]
+    with pytest.raises(SystemExit) :
+        flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_endpoint_health"]["status"] == "not_configured"
+    assert result["meta_endpoint_health"]["status"] == "not_configured"
+    flows.httpx.post.assert_not_called()
+
+
+def test_cli_health_attempts_local_ping_when_meta_health_lookup_fails(
+    health_cli, capsys,
+) -> None :
+    
+    metadata, keys = health_cli
+    storage = flows.SyncSupabaseStorage.return_value
+    storage.get_active_flows_by_name.return_value[0].update(
+        endpoint_uri = metadata["endpoint_uri"], data_api_version = "3.0",
+    )
+    flows.httpx.get.side_effect = [
+        flows.MetaGraphError("Health lookup denied"),
+        httpx.Response( 200, json = keys),
+    ]
+    with pytest.raises(SystemExit) :
+        flows.main()
+    result = json.loads(capsys.readouterr().out)
+    assert result["local_endpoint_health"]["status"] == "active"
+    assert result["meta_endpoint_health"]["status"] == "unknown"
+    assert result["endpoint_uri_source"] == "database"
+    storage.get_latest_flow_endpoint_availability.assert_not_called()
+    flows.httpx.post.assert_called_once()

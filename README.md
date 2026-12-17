@@ -988,6 +988,20 @@ The CLI registers the draft in the shared database and returns JSON with `flow_i
 It prints endpoint setup instructions on stderr and returns without probing the endpoint or requesting publication.
 Exempt the printed Flow endpoint from incoming payload filters so Meta's encrypted POST requests reach the worker.
 Ensure the worker can decrypt and answer Meta's endpoint health check using the provisioned key.
+To check health without publishing, run:
+```bash
+python -m wa_agents.flows \
+  --health-check \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler
+```
+
+This checks database connectivity first, then reports two separate results: `local_endpoint_health` for an encrypted ping from the CLI machine, and `meta_endpoint_health` derived from Meta's reported Flow health.
+Either side can report an endpoint problem while the other succeeds; an unavailable Meta health query is reported as unknown rather than endpoint unavailability.
+Only when Meta reports endpoint unavailability does it retrieve the latest `ENDPOINT_AVAILABILITY` notification received by the listener's webhook for this WABA and Flow, including recovery notifications.
+Exit status is 0 only when Meta reports `AVAILABLE`, the Flow has no validation errors and is draft or published, and any required endpoint passes; failures, limitations, and unknown health return 1.
+See [checking Flow health](docs/flow_setup.md#check-health-without-publishing) for output details and limitations.
+
 Then check and publish the registered draft:
 ```bash
 python -m wa_agents.flows \
@@ -998,10 +1012,11 @@ python -m wa_agents.flows \
 
 `--publish` resolves the active Flow by name within the selected WABA; a missing or ambiguous registration stops before Meta requests.
 Flow names are not unique in the database, so use a distinct name within each WABA.
-The publication command checks endpoint reachability and lets Meta validate encrypted endpoint health during publication; the shared database connection is required to upsert registration.
+The publication command sends the publish request directly to Meta, which validates the endpoint from its own network; the shared database connection is required to upsert registration.
+Local endpoint DNS or connectivity failures do not block `--publish` or `--update`; neither command probes the endpoint from the CLI machine.
 Successful publication updates the registration to `PUBLISHED`.
-If endpoint checks or publication fail, the `DRAFT` registration remains; fix the reported issue and rerun `--publish`.
-An unavailable endpoint or failed endpoint health check reports `publication_pending = true` and setup instructions with exit status 0; inspect the reported status rather than assuming success.
+If Meta rejects publication, the `DRAFT` registration remains; fix the reported issue and rerun `--publish`.
+An endpoint failure reported by Meta during publication reports `publication_pending = true` and setup instructions with exit status 0; inspect the reported status rather than assuming success.
 An already-published registered Flow is synchronized with its current metadata without republishing it or rotating its keys.
 Use a token for the connected Meta app.
 Meta's [Flows API](https://developers.facebook.com/documentation/business-messaging/whatsapp/flows/guides/flowsapi) enforces the remaining publication checks.
@@ -1031,8 +1046,21 @@ python -m wa_agents.flows \
 ```
 
 `--download` uses the existing database registration to resolve the Flow, then fetches its current JSON from Meta without changing either service.
+It validates the JSON and preserves the asset's original bytes and formatting, avoiding whitespace differences introduced by reformatting the download.
 Omit `--output` to emit JSON to stdout; status information goes to stderr.
-See [downloading and comparing definitions](docs/flow_setup.md#6-download-and-compare-the-current-definition) for a comparison that ignores formatting and object-key ordering.
+To compare directly with a local file without saving a download:
+```bash
+python -m wa_agents.flows \
+  --compare \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler \
+  --flow-json support-handler.json
+```
+
+`--compare` first checks for identical bytes, then compares canonical JSON if the bytes differ.
+It reports whether the files are identical byte-by-byte, their canonical representations are identical, or their canonical representations differ.
+Either match returns exit status 0; different content returns 1.
+See [downloading and comparing definitions](docs/flow_setup.md#6-download-and-compare-the-current-definition) for details.
 
 Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
 Decrypted endpoint payloads, application state, and responses are encrypted at rest.

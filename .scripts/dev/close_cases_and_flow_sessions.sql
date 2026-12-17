@@ -20,15 +20,15 @@
 
 DO $$
 DECLARE
-  v_business_display_phone_number wa_agents.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
-  v_contact_identifier            wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
-  v_close_flow_sessions           BOOLEAN := TRUE;
-  v_contacts                      BIGINT[];
-  v_matching_contacts             BIGINT;
-  v_closed_cases                  BIGINT;
-  v_resolved_notifications        BIGINT;
-  v_closed_flow_sessions          BIGINT := 0;
-  v_reset_burst_scores            BIGINT;
+  v_business_phone_number   wa_agents.T_NO_WS_STR := '<BUSINESS_DISPLAY_PHONE_NUMBER>';
+  v_contact_identifier      wa_agents.T_NO_WS_STR := '<WA_ID_OR_USER_ID>';
+  v_close_flow_sessions     BOOLEAN := TRUE;
+  v_contacts                BIGINT[];
+  v_matching_contacts       BIGINT;
+  v_closed_cases            BIGINT;
+  v_resolved_notifications  BIGINT;
+  v_closed_flow_sessions    BIGINT := 0;
+  v_reset_burst_scores      BIGINT;
 BEGIN
   
   SELECT
@@ -45,8 +45,8 @@ BEGIN
     wa_agents.api_contacts      AS contact      ON phone_number.id = contact.phone_number
   WHERE
     (
-      ( v_business_display_phone_number   = 'all'                           ) OR
-      ( phone_number.display_phone_number = v_business_display_phone_number )
+      ( v_business_phone_number           = 'all'                   ) OR
+      ( phone_number.display_phone_number = v_business_phone_number )
     )
     AND
     (
@@ -59,8 +59,8 @@ BEGIN
   END IF;
   
   IF
-    ( v_business_display_phone_number <> 'all' ) AND
-    ( v_matching_contacts             <> 1     )
+    ( v_business_phone_number <> 'all' ) AND
+    ( v_matching_contacts     <> 1     )
   THEN
     RAISE EXCEPTION
       'Expected to find one contact, found %',

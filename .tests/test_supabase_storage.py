@@ -857,3 +857,21 @@ def test_flow_registration_preflight_plans_without_writing(
     )
     if asynchronous :
         connection.execute.assert_awaited_once()
+
+
+@pytest.mark.parametrize( "is_async", [ False, True ])
+@pytest.mark.parametrize( "result", [ None, { "payload_id" : 17 } ])
+def test_latest_flow_endpoint_availability_wrapper( monkeypatch, is_async, result) -> None :
+    
+    storage_class = (
+        supabase.AsyncSupabaseStorage if is_async else supabase.SyncSupabaseStorage
+    )
+    storage = storage_class("postgresql://test")
+    fetch = ( AsyncMock if is_async else Mock )(return_value = result)
+    monkeypatch.setattr( storage, "_fetch_one", fetch)
+    call = storage.get_latest_flow_endpoint_availability( "123", "456")
+    assert ( asyncio.run(call) if is_async else call ) == result
+    fetch.assert_called_once_with(
+        supabase.SQL_GET_LATEST_FLOW_ENDPOINT_AVAILABILITY,
+        { "waba_id" : "123", "flow_id" : "456" },
+    )

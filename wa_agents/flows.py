@@ -11,6 +11,7 @@ import hmac
 import inspect
 import json
 import logging
+import secrets
 import shlex
 import sys
 import time
@@ -32,6 +33,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import (
     hashes,
     padding as symmetric_padding,
@@ -620,13 +622,82 @@ def provision_flow_waba(
     }
 
 
+def check_flow_endpoint(
+    endpoint_uri     : str,
+    public_key       : str,
+    *,
+    data_api_version : str = "3.0",
+) -> None :
+    """
+    Send an encrypted ping and require an authenticated, active endpoint response.
+    """
+    key = serialization.load_pem_public_key(public_key.encode("ascii"))
+    if not isinstance( key, rsa.RSAPublicKey) :
+        raise ValueError(f"In {here()}: Expected an RSA public key")
+    
+    aes_key = AESGCM.generate_key(bit_length = 128)
+    iv      = secrets.token_bytes(16)
+    payload = canonical_flow_json({
+        "version" : data_api_version,
+        "action"  : "ping",
+    })
+    
+    encrypted_key = key.encrypt(
+        aes_key,
+        asymmetric_padding.OAEP(
+            mgf       = asymmetric_padding.MGF1(hashes.SHA256()),
+            algorithm = hashes.SHA256(),
+            label     = None,
+        ),
+    )
+    response = httpx.post(
+        endpoint_uri,
+        json = {
+            "encrypted_aes_key"   : base64.b64encode(encrypted_key).decode("ascii"),
+            "initial_vector"      : base64.b64encode(iv).decode("ascii"),
+            "encrypted_flow_data" : base64.b64encode(
+                AESGCM(aes_key).encrypt( iv, payload, None),
+            ).decode("ascii"),
+        },
+        timeout = 30,
+    )
+    if not response.is_success :
+        raise RuntimeError(
+            f"In {here()}: Endpoint returned HTTP {response.status_code}"
+        )
+    
+    try :
+        plaintext = AESGCM(aes_key).decrypt(
+            bytes( byte ^ 0xFF for byte in iv),
+            base64.b64decode( response.text.strip(), validate = True),
+            None,
+        )
+        health = json.loads(plaintext)
+    
+    except ( ValueError, InvalidTag) as ex :
+        raise RuntimeError(
+            f"In {here()}: Endpoint response is not valid encrypted JSON"
+        ) from ex
+    
+    if (
+        ( not isinstance( health, dict)             ) or
+        ( not isinstance( health.get("data"), dict) ) or
+        ( health["data"].get("status") != "active"  )
+    ) :
+        raise RuntimeError(
+            f"In {here()}: Endpoint did not report data.status = active"
+        )
+    
+    return
+
+
 def main() -> None :
     """
-    Create, update, publish, or download a registered Flow
+    Create, update, publish, download, compare, or check a registered Flow
     """
     
     parser = argparse.ArgumentParser(
-        description = "Create a Flow draft, or update, publish, or download a Flow by name",
+        description = "Create a Flow draft, or manage and check a registered Flow by name",
     )
     mode = parser.add_mutually_exclusive_group(required = True)
     mode.add_argument(
@@ -643,6 +714,16 @@ def main() -> None :
         "--update",
         action = "store_true",
         help   = "Replace a registered Flow's JSON and attempt republication",
+    )
+    mode.add_argument(
+        "--health-check",
+        action = "store_true",
+        help   = "Check Meta health and encrypted endpoint ping without publishing",
+    )
+    mode.add_argument(
+        "--compare",
+        action = "store_true",
+        help   = "Compare the current remote JSON with --flow-json without changing either",
     )
     mode.add_argument(
         "--download",
@@ -662,7 +743,7 @@ def main() -> None :
     parser.add_argument(
         "--flow-json",
         type = Path,
-        help = "Required for update; draft creation reads <handler-key>.json",
+        help = "Required for update/compare; draft creation reads <handler-key>.json",
     )
     parser.add_argument(
         "--handler-key",
@@ -670,7 +751,7 @@ def main() -> None :
     )
     parser.add_argument(
         "--flow-name",
-        help = "Required for publish/update/download; creation uses --handler-key",
+        help = "Required for existing-Flow operations; creation uses --handler-key",
     )
     parser.add_argument(
         "--flow-category",
@@ -707,8 +788,12 @@ def main() -> None :
     
     else :
         operation = (
+            "--compare"
+            if args.compare else
             "--download"
             if args.download else
+            "--health-check"
+            if args.health_check else
             "--update"
             if args.update   else
             "--publish"
@@ -717,11 +802,11 @@ def main() -> None :
         if not args.flow_name :
             parser.error(f"In {here()}: {operation} requires --flow-name")
         
-        if ( args.update and ( not args.flow_json ) ) :
-            parser.error(f"In {here()}: --update requires --flow-json")
+        if ( ( args.update or args.compare ) and ( not args.flow_json ) ) :
+            parser.error(f"In {here()}: {operation} requires --flow-json")
         
         if any([
-            args.flow_json if not args.update else None,
+            args.flow_json if not ( args.update or args.compare ) else None,
             args.handler_key,
             args.flow_category,
             args.endpoint_base_uri,
@@ -760,7 +845,11 @@ def main() -> None :
     
     if args.flow_json :
         try :
-            flow_json  = args.flow_json.read_text(encoding = "utf-8")
+            flow_json = (
+                args.flow_json.read_bytes()
+                if args.compare else
+                args.flow_json.read_text(encoding = "utf-8")
+            )
             definition = json.loads(flow_json)
         
         except ( OSError, ValueError) as ex :
@@ -831,31 +920,53 @@ def main() -> None :
     result            = { "waba_id" : waba_id }
     
     if not args.create_draft :
-        response = httpx.get(
-            f"{META_GRAPH_API_URL}/{flow_id}",
-            headers = write_headers( content_type = False),
-            params  = {
-                "fields" : (
-                    "name,status,validation_errors,"
-                    "endpoint_uri,whatsapp_business_account,json_version,data_api_version"
-                ),
-            },
-            timeout = 30,
-        )
+        metadata_error = None
+        try :
+            response = httpx.get(
+                f"{META_GRAPH_API_URL}/{flow_id}",
+                headers = write_headers( content_type = False),
+                params  = {
+                    "fields" : (
+                        "name,status,validation_errors,"
+                        "endpoint_uri,whatsapp_business_account,json_version,data_api_version"
+                        + (
+                            f",health_status.phone_number({phone_number_id})"
+                            if args.health_check else ""
+                        )
+                    ),
+                },
+                timeout = 30,
+            )
         
-        draft = parse_graph_response(response)
-        if ( draft.get("whatsapp_business_account") or {} ).get("id") != waba_id :
+            draft = parse_graph_response(response)
+        except ( MetaGraphError, httpx.RequestError) as ex :
+            if not args.health_check :
+                raise
+            metadata_error = f"Meta health lookup failed ({type(ex).__name__})"
+            draft = {}
+        
+        if (
+            ( metadata_error is None ) and
+            ( ( draft.get("whatsapp_business_account") or {} ).get("id") != waba_id )
+        ) :
             parser.error(
                 f"In {here()}: Flow {flow_id} does not belong to WABA {waba_id}"
             )
         
-        endpoint_uri = draft.get("endpoint_uri")
+        endpoint_uri = (
+            registered.get("endpoint_uri")
+            if metadata_error else
+            draft.get("endpoint_uri")
+        )
         flow_name    = draft.get("name") or args.flow_name
         if endpoint_uri :
             result["endpoint_uri"] = endpoint_uri
         
         flow_status = draft.get("status")
-        if flow_status not in { "DRAFT", "PUBLISHED" } :
+        if (
+            ( not args.health_check                       ) and
+            ( flow_status not in { "DRAFT", "PUBLISHED" } )
+        ) :
             parser.error(f"In {here()}: Flow {flow_id} is neither draft nor published")
         
         flow_json_version = draft.get("json_version")      or "7.1"
@@ -866,7 +977,7 @@ def main() -> None :
         endpoint_uri = f"{endpoint_base_uri}/flows/{waba_id}"
         result["endpoint_uri"] = endpoint_uri
     
-    if args.download :
+    if args.download or args.compare :
         response = httpx.get(
             f"{META_GRAPH_API_URL}/{flow_id}/assets",
             headers = write_headers( content_type = False),
@@ -917,14 +1028,31 @@ def main() -> None :
                 f"In {here()}: Downloaded Flow JSON must contain an object"
             )
         
-        content = json.dumps( definition, ensure_ascii = False, indent = 2) + "\n"
+        # Preserve the uploaded layout, including inline objects and arrays.
+        content = response.content
+        if args.compare :
+            if flow_json == content :
+                print("Files are identical byte-by-byte.")
+            elif (
+                canonical_flow_json(json.loads(flow_json)) ==
+                canonical_flow_json(definition           )
+            ) :
+                print(
+                    "Files differ byte-by-byte, but their canonical JSON "
+                    "representations are identical."
+                )
+            else :
+                print("Files differ: their canonical JSON representations are different.")
+                raise SystemExit(1)
+            return
+        
         if args.output :
             try :
-                args.output.write_text( content, encoding = "utf-8")
+                args.output.write_bytes(content)
             except OSError as ex :
                 parser.error(f"In {here()}: Cannot write downloaded Flow JSON: {ex}")
         else :
-            sys.stdout.write(content)
+            sys.stdout.buffer.write(content)
         
         print(
             f"Downloaded Flow '{flow_name}' ({flow_status}) to {args.output or 'stdout'}",
@@ -935,6 +1063,145 @@ def main() -> None :
     
     if endpoint_uri :
         print( f"Flow endpoint URI: {endpoint_uri}", file = sys.stderr)
+    
+    if args.health_check :
+        
+        health = draft.get("health_status") or {}
+        flow_health = [
+            entity for entity in health.get( "entities", [])
+            if entity.get("entity_type") == "FLOW"
+        ]
+        endpoint_errors = [
+            error for entity in flow_health for error in entity.get( "errors", [])
+            if any(
+                term in error.get( "error_description", "").lower()
+                for term in ( "endpoint", "health check")
+            )
+        ]
+        meta_endpoint_health = { "status" : "unknown" }
+        if metadata_error :
+            result["meta_health_error"] = metadata_error
+            result["endpoint_uri_source"] = "database"
+        elif endpoint_errors or flow_status in { "BLOCKED", "THROTTLED" } :
+            meta_endpoint_health = {
+                "status" : "unavailable",
+                "errors" : endpoint_errors,
+            }
+        elif not endpoint_uri :
+            meta_endpoint_health["status"] = (
+                "not_configured" if draft.get("data_api_version") else "not_required"
+            )
+        elif (
+            ( health.get("can_send_message") == "AVAILABLE" ) or
+            any( entity.get("can_send_message") == "AVAILABLE" for entity in flow_health )
+        ) :
+            meta_endpoint_health["status"] = "available"
+        
+        local_endpoint_health = { "status" : "unknown" }
+        if endpoint_uri :
+            checking_endpoint = False
+            try :
+                response = httpx.get(
+                    f"{META_GRAPH_API_URL}/{phone_number_id}/whatsapp_business_encryption",
+                    headers = write_headers( content_type = False),
+                    timeout = 30,
+                )
+                keys = parse_graph_response(response).get( "data", [])
+                if (
+                    ( len(keys) != 1                                                 ) or
+                    ( keys[0].get("business_public_key_signature_status") != "VALID" ) or
+                    ( not keys[0].get("business_public_key")                         )
+                ) :
+                    raise RuntimeError(
+                        f"In {here()}: Expected one uploaded public key "
+                        f"with VALID signature"
+                    )
+                checking_endpoint = True
+                check_flow_endpoint(
+                    endpoint_uri,
+                    keys[0]["business_public_key"],
+                    data_api_version = (
+                        registered.get("data_api_version") or "3.0"
+                        if metadata_error else data_api_version
+                    ),
+                )
+            except httpx.RequestError as ex :
+                local_endpoint_health = {
+                    "status" : "failed" if checking_endpoint else "unknown",
+                    "error"  : f"Connection failed ({type(ex).__name__})",
+                }
+            except ( RuntimeError, ValueError) as ex :
+                local_endpoint_health = {
+                    "status" : "failed" if checking_endpoint else "unknown",
+                    "error"  : str(ex),
+                }
+            else :
+                local_endpoint_health = {
+                    "status" : "active",
+                }
+        
+        elif not metadata_error :
+            if draft.get("data_api_version") :
+                local_endpoint_health = {
+                    "status" : "not_configured",
+                    "error"  : "Missing endpoint URI",
+                }
+            else :
+                local_endpoint_health["status"] = "not_required"
+        
+        healthy = (
+            ( health.get("can_send_message") == "AVAILABLE"                     ) and
+            ( flow_status in { "DRAFT", "PUBLISHED" }                           ) and
+            ( not validation_errors                                             ) and
+            ( local_endpoint_health["status"] in { "active", "not_required" }   ) and
+            ( meta_endpoint_health["status"] in { "available", "not_required" } )
+        )
+        result.update(
+            flow_id               = flow_id,
+            flow_name             = flow_name,
+            flow_status           = flow_status,
+            health_status         = health,
+            validation_errors     = validation_errors,
+            local_endpoint_health = local_endpoint_health,
+            meta_endpoint_health  = meta_endpoint_health,
+            healthy               = healthy,
+        )
+        
+        if meta_endpoint_health["status"] == "unavailable" :
+            try :
+                latest = storage.get_latest_flow_endpoint_availability( waba_id, flow_id)
+            except ( PsycopgError, RuntimeError) as ex :
+                result["availability_webhook_error"] = (
+                    f"Webhook lookup failed ({type(ex).__name__})"
+                )
+            else :
+                if latest :
+                    latest["received_at"] = latest["received_at"].isoformat()
+                result["last_availability_webhook"] = latest
+                print(
+                    "Last availability webhook is historical; it may predate this check."
+                    if latest else
+                    "No endpoint-availability webhook found for this Flow in the database.",
+                    file = sys.stderr,
+                )
+        
+        print(
+            f"Local endpoint: {local_endpoint_health['status']}. "
+            f"Meta endpoint: {meta_endpoint_health['status']}.",
+            file = sys.stderr,
+        )
+        print(json.dumps( result, indent = 2))
+        print(
+            "Health check passed." if healthy else
+            "Health check failed, is limited, or could not be completed; "
+            "inspect both results.",
+            file = sys.stderr,
+        )
+        
+        if not healthy :
+            raise SystemExit(1)
+        
+        return
     
     if args.create_draft :
         result.update( provision_flow_waba( waba_id, [ phone_number_id ]) )
@@ -1061,30 +1328,10 @@ def main() -> None :
         print( f"Then run:\n  {publish_command}", file = sys.stderr)
         return
     
+    # Meta validates endpoint health from its network during publication.
+    # Local endpoint DNS or reachability must not prevent the Graph API request.
     endpoint_issue = None
-    if endpoint_uri :
-        # This checks routing only; Meta checks encrypted endpoint health at publication.
-        try :
-            probe = httpx.post(
-                endpoint_uri,
-                content = b"{",
-                headers = { "Content-Type" : "application/json" },
-                timeout = 10,
-            )
-        except httpx.RequestError as ex :
-            endpoint_issue = f"Endpoint connection failed ({type(ex).__name__})."
-        else :
-            if (
-                ( not probe.is_success                       ) and
-                ( probe.status_code not in { 400, 421, 422 } )
-            ) :
-                detail = probe.headers.get( "x-amzn-errortype", probe.reason_phrase)
-                endpoint_issue = f"Endpoint returned HTTP {probe.status_code} {detail}."
-    
-    if (
-        ( flow_id                ) and
-        ( endpoint_issue is None )
-    ) :
+    if flow_id :
         try :
             response = httpx.post(
                 url     = f"{META_GRAPH_API_URL}/{flow_id}/publish",
