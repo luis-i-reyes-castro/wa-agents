@@ -24,8 +24,8 @@ The CLI preserves exported values when loading dotenv, so a stale shell key can 
 Follow the [credential-loading guidance](flow_setup.md#1-prepare-the-application-and-credentials) before provisioning.
 
 A failed read-only decryption does not alter ciphertext.
-Successfully encrypting new completion data proves that a key was available, not that it matches the key used for the WABA private key or older sessions.
-Verify compatibility by decrypting existing fields and comparing completion tokens with their sessions without printing plaintext or changing records.
+Successfully writing new completion JSON proves that the database accepted the row, not that `ENCRYPTION_KEY` matches the WABA private key or older launch tokens.
+Verify credential compatibility by decrypting an existing private key or launch token without printing plaintext or changing records.
 
 ## Keep the Draft When Endpoint Setup Is Incomplete
 
@@ -51,16 +51,17 @@ If publication happens in WhatsApp Manager, rerun the `--publish` command to syn
 Screen exchanges and Meta's encrypted endpoint health check reach the worker.
 The final `interactive.nfm_reply` reaches the listener through the normal messages webhook.
 It contains JSON over HTTPS, not the RSA-encrypted envelope used by the worker's Flow endpoint.
-Before enqueueing it, the listener calls `complete_flow_session()` to mark the session completed and encrypt its completion data.
+Before enqueueing it, the listener calls `complete_flow_session()` to mark the session completed and store its completion JSON.
 
-If the listener lacks `ENCRYPTION_KEY`, it raises `Environment variable 'ENCRYPTION_KEY' was not found` and returns HTTP 500 without enqueueing that completion message.
-The worker cannot execute completion-dependent actions such as statement-PDF delivery.
+A missing `ENCRYPTION_KEY` does not by itself reject that completion.
+Database errors, an unmatched launch-token hash, or a session that is not `sent` or `active` still stop the enqueue.
+The worker then cannot execute completion-dependent actions such as statement-PDF delivery.
 Normal messages, Flow screens, and the listener's database-only `/healthz` check can still work.
 The raw audit row is saved before normalization; a later transaction failure can leave it with `contact = NULL`, `validated = FALSE`, and no validation errors.
 Search the bounded raw audit window for `nfm_reply` as well as querying by contact, and use listener logs to establish the exception.
 
-Inject the worker's existing `ENCRYPTION_KEY` into the listener too, using the same secret value as the provisioning CLI.
-Do not generate a listener-specific key or substitute the Flow RSA private key.
+Give the listener `ENCRYPTION_KEY` only when that process reads or writes encrypted credentials or launch tokens.
+Use the worker's existing value; do not generate a listener-specific key or substitute the Flow RSA private key.
 Verify the full path by finishing a Flow and checking its completed session, queued message, and worker follow-up.
 
 ## Flow Builder Validation

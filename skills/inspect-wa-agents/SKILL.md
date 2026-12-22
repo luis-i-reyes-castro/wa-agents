@@ -54,7 +54,6 @@ Interpret all three result sections together:
 
 Run the bundled read-only Flow query with the same business and contact identifiers:
 ```bash
-# ENCRYPTION_KEY must already be exported in the client environment.
 psql "$DATABASE_URL" \
   -v business_display_phone_number=593962939146 \
   -v contact_wa_id=593995341161 \
@@ -62,10 +61,10 @@ psql "$DATABASE_URL" \
 ```
 
 When running from another repository, use the absolute path under `~/wa-agents`.
-The script reads `ENCRYPTION_KEY` directly from the client environment and decrypts Flow data only in the query result; it never prints the Flow token.
-Do not pass the key with `-v`, put it in the script, or commit it.
-Treat decrypted customer data as sensitive, and do not redirect, retain, or share the output.
-A wrong key stops the script at the first failed decryption.
+Session state, completion payloads, and exchange bodies are `JSONB`.
+The script reads them directly and removes `flow_token` from completion and exchange JSON in the result.
+It does not print `flow_token_encrypted`.
+Treat the returned customer data as sensitive, and do not redirect, retain, or share the output.
 
 Review every Flow session together with its launch and completion messages, status, definition, decrypted session state, data exchanges, HTTP results, latency, and errors.
 Correlate these rows with the case-state diagnostic and bounded runtime logs before identifying the first broken boundary.

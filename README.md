@@ -111,14 +111,14 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | ----------------- | ------- | ------------- |
 | `WA_VERIFY_TOKEN` | Listener | Meta verifies the webhook subscription; configure the same value in Meta. |
 | `WA_TOKEN`        | Worker / other sending process | Sending or fetching media for an active registration without an Embedded Signup record. |
-| `ENCRYPTION_KEY`  | Worker / signup administration | Reading or writing encrypted Embedded Signup business tokens, Flow private keys, or Flow session/exchange data. |
-| `ENCRYPTION_KEY`  | Listener | Processing Flow-completion webhook messages, which persist encrypted completion data. Use the same key as the worker. |
+| `ENCRYPTION_KEY`  | Worker / signup administration | Reading or writing encrypted Embedded Signup business tokens, Flow private keys, or Flow launch tokens. |
+| `ENCRYPTION_KEY`  | Listener | Required when that process also reads or writes those encrypted credentials. Flow completion JSON does not use it. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
-For Flows, inject the same existing `ENCRYPTION_KEY` into the listener, worker, and provisioning CLI.
-It is the shared database-encryption secret, not the RSA key pair used for Meta's encrypted Flow endpoint.
-The listener encrypts completion data in `complete_flow_session()` before enqueueing the final `nfm_reply` message.
-Without the key, that webhook returns HTTP 500 and the worker does not receive the completion message, so completion-dependent actions cannot run.
+For Flows, inject the same existing `ENCRYPTION_KEY` into the worker and provisioning CLI.
+It is the shared database-encryption secret for credentials and launch tokens, not the RSA key pair used for Meta's encrypted Flow endpoint.
+`complete_flow_session()` stores completion JSON as `JSONB` before enqueueing the final `nfm_reply` message.
+A listener that only persists that completion does not need `ENCRYPTION_KEY`.
 The listener's `/healthz` checks database connectivity, not this key requirement; verify an actual Flow completion before release.
 Meta app IDs and app secrets are supplied through the constructor's `apps` definitions, not package environment variables.
 The combined server needs all variables applicable to its listener and worker features.
@@ -949,8 +949,8 @@ The schema stores:
 
 - one RSA key pair per WABA, with the private key encrypted by `ENCRYPTION_KEY`;
 - Flow definitions registered by the setup CLI or storage API;
-- expiring, single-user launch sessions and encrypted application state;
-- encrypted endpoint request/response audits with idempotent retry replay; and
+- expiring, single-user launch sessions, with the launch token encrypted and application state stored as `JSONB`;
+- plaintext endpoint request/response audits with idempotent retry replay; and
 - Meta Flow lifecycle, health, and error webhook events.
 
 First, provision keys and create and register a draft:
@@ -1062,8 +1062,8 @@ It reports whether the files are identical byte-by-byte, their canonical represe
 Either match returns exit status 0; different content returns 1.
 See [downloading and comparing definitions](docs/flow_setup.md#6-download-and-compare-the-current-definition) for details.
 
-Flow launch tokens are encrypted in session storage and redacted from ordinary outbound-message JSON.
-Decrypted endpoint payloads, application state, and responses are encrypted at rest.
+Flow launch tokens are encrypted in `flow_token_encrypted` and redacted from ordinary outbound-message JSON.
+Application state, completion payloads, and endpoint request/response bodies are stored as `JSONB`.
 The endpoint returns HTTP 421 for transport decryption failures and HTTP 432 for invalid, expired, or superseded sessions.
 
 ### Flow Media Uploads

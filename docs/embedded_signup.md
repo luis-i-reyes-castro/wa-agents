@@ -178,7 +178,7 @@ Then confirm that signed contact/history webhooks update storage without adding 
 Finally, send a new message and check the listener-to-worker path and echo handling.
 A successful Meta dialog or a `request_id` alone does not establish that the integration is healthy.
 
-If the project uses WhatsApp Flows, the listener also needs the shared `ENCRYPTION_KEY` to persist final Flow replies before enqueueing them.
+If the project uses WhatsApp Flows, the listener persists final Flow replies as `JSONB` before enqueueing them.
 See the [Flow setup guide](flow_setup.md) for that additional completion check.
 
 ## Source Map

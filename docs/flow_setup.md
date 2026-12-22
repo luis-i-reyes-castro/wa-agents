@@ -15,7 +15,7 @@ For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learne
 - Apply the database schema in [`abc_DDL.sql`](../wa_agents/sql/abc_DDL.sql) and any required migrations for an existing installation.
 - Configure the WABA and activate the target phone registration in `wa_agents.api_businesses` and `wa_agents.api_phone_numbers`.
 - Set `WA_TOKEN` to a token for the connected Meta app with access to the WABA.
-- Supply the same existing `ENCRYPTION_KEY` to the listener, worker, and provisioning CLI; this is the shared database-encryption secret, not the Flow RSA key pair.
+- Supply the same existing `ENCRYPTION_KEY` to the worker and provisioning CLI; this is the shared database-encryption secret for credentials and launch tokens, not the Flow RSA key pair.
 - Set `SUPABASE_DB_CONNECTION_URL_IPv4` or `SUPABASE_DB_CONNECTION_URL_IPv6` to the project's shared connection URL in every process.
 - Give the database role the SELECT/INSERT/UPDATE permissions required by the key and Flow upserts.
 - Implement the Flow handler and configure the worker's `flow_endpoint_path` and handler registration.
@@ -25,7 +25,8 @@ For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learne
 The default endpoint path is `/flows/{waba_id}`.
 It is separate from the application's normal WhatsApp webhook path.
 The endpoint can be configured after draft creation, but it must pass Meta's health check before publication.
-The listener needs `ENCRYPTION_KEY` even though the worker serves that endpoint: the listener encrypts completion data before enqueueing the final Flow reply.
+The listener stores completion JSON without `ENCRYPTION_KEY`.
+It needs that variable only when the same process also reads or writes encrypted business tokens, WABA private keys, or Flow launch tokens.
 Completion webhooks themselves are ordinary JSON over HTTPS; RSA decryption applies to the worker's separate Flow data endpoint.
 
 The CLI loads dotenv from its working directory or an ancestor without overriding existing environment values.
