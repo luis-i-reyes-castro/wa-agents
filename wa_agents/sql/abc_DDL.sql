@@ -1719,8 +1719,8 @@ CREATE TABLE IF NOT EXISTS wa_agents.api_flow_sessions (
   flow_token_encrypted  BYTEA       NOT NULL,
   flow_token_hash       wa_agents.T_NO_WS_STR
                                     NOT NULL,
-  session_state         BYTEA       DEFAULT NULL,
-  completion_data       BYTEA       DEFAULT NULL,
+  session_state         JSONB       DEFAULT NULL,
+  completion_data       JSONB       DEFAULT NULL,
   session_status        wa_agents.T_WHATSAPP_FLOW_SESSION_STATUS
                                     NOT NULL DEFAULT 'created',
   last_error            JSONB       DEFAULT NULL,
@@ -1799,8 +1799,8 @@ CREATE TABLE IF NOT EXISTS wa_agents.api_flow_data_exchanges (
   request_hash        wa_agents.T_NO_WS_STR NOT NULL,
   request_action      wa_agents.T_NO_WS_STR NOT NULL,
   request_screen      wa_agents.T_NO_WS_STR DEFAULT NULL,
-  request_data        BYTEA                 NOT NULL,
-  response_data       BYTEA                 DEFAULT NULL,
+  request_data        JSONB                 NOT NULL,
+  response_data       JSONB                 DEFAULT NULL,
   exchange_status     wa_agents.T_WHATSAPP_FLOW_EXCHANGE_STATUS
                                             NOT NULL DEFAULT 'processing',
   http_status         SMALLINT              DEFAULT NULL,

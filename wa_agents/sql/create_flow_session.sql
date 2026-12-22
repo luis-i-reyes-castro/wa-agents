@@ -37,9 +37,6 @@ VALUES (
   now() + INTERVAL '24 hours',
   wa_agents.encrypt_text( @flow_token, @secret_key),
   @flow_token_hash,
-  CASE
-    WHEN @session_state::TEXT IS NULL THEN NULL
-    ELSE wa_agents.encrypt_text( @session_state::TEXT, @secret_key)
-  END
+  @session_state::JSONB
 )
 RETURNING *;

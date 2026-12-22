@@ -2,7 +2,6 @@
   -- flow_token_hash   : SHA-256 hex digest
   -- completion_message : api_inbound_messages.id
   -- completion_data   : canonical JSON string
-  -- secret_key        : ENCRYPTION_KEY
 
 UPDATE
   wa_agents.api_flow_sessions AS session
@@ -10,7 +9,7 @@ SET
   updated_at         = now(),
   completed_at       = now(),
   completion_message = @completion_message,
-  completion_data    = wa_agents.encrypt_text( @completion_data, @secret_key),
+  completion_data    = @completion_data::JSONB,
   session_status     = 'completed'
 WHERE
   ( session.flow_token_hash = @flow_token_hash      ) AND

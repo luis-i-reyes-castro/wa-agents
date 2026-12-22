@@ -1,8 +1,8 @@
 -- Read-only WhatsApp Flow diagnostic for PostgreSQL/psql.
 --
--- Reads ENCRYPTION_KEY from the client environment. Decrypted output is sensitive.
+-- Session state, completion payloads, and exchange bodies are JSONB.
+-- Output is sensitive. flow_token is removed from completion and exchange JSON.
 -- Usage:
---   # ENCRYPTION_KEY must already be exported in the client environment.
 --   psql "$DATABASE_URL" \
 --     -v business_display_phone_number=593962939146 \
 --     -v contact_wa_id=593995341161 \
@@ -19,13 +19,6 @@
 \if :{?contact_wa_id}
 \else
   \echo 'Missing required psql variable: contact_wa_id'
-  \quit
-\endif
-
-\getenv encryption_key ENCRYPTION_KEY
-\if :{?encryption_key}
-\else
-  \echo 'Missing required environment variable: ENCRYPTION_KEY'
   \quit
 \endif
 
@@ -87,15 +80,10 @@ SELECT
   ses.completion_message       AS completion_api_message_id,
   completion.msg_id            AS completion_whatsapp_message_id,
   completion.msg_ts            AS completion_message_at,
-  CASE
-    WHEN ses.session_state IS NULL THEN NULL
-    ELSE decrypt_text( ses.session_state, :'encryption_key')::JSONB
-  END                          AS session_state,
+  ses.session_state            AS session_state,
   CASE
     WHEN ses.completion_data IS NULL THEN NULL
-    ELSE (
-      decrypt_text( ses.completion_data, :'encryption_key')::JSONB - 'flow_token'
-    )
+    ELSE ses.completion_data - 'flow_token'
   END                          AS completion_data,
   ses.last_error               AS last_error
 FROM
@@ -121,7 +109,7 @@ ORDER BY
   ses.created_at ASC,
   ses.id         ASC;
 
--- Every data exchange for those sessions, including decrypted request/response data.
+-- Every data exchange for those sessions, including request/response JSON.
 WITH target_sessions AS (
   SELECT
     ses.id,
@@ -157,17 +145,10 @@ SELECT
   exc.request_hash             AS request_hash,
   exc.request_action           AS request_action,
   exc.request_screen           AS request_screen,
-  (
-    decrypt_text(
-      exc.request_data,
-      :'encryption_key'
-    )::JSONB - 'flow_token'
-  )                             AS request_data,
+  ( exc.request_data - 'flow_token' ) AS request_data,
   CASE
     WHEN exc.response_data IS NULL THEN NULL
-    ELSE (
-      decrypt_text( exc.response_data, :'encryption_key')::JSONB - 'flow_token'
-    )
+    ELSE exc.response_data - 'flow_token'
   END                          AS response_data,
   exc.exchange_status          AS exchange_status,
   exc.http_status              AS http_status,

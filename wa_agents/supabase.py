@@ -1459,7 +1459,6 @@ class SyncSupabaseStorage :
                     if ( completion_data is not None ) else None
                 ),
                 "last_error"      : _json_param(last_error),
-                "secret_key"      : get_encryption_key(),
             },
         )
     
@@ -1488,7 +1487,6 @@ class SyncSupabaseStorage :
             {
                 "session_id"   : session_id,
                 "request_hash" : request_hash,
-                "secret_key"   : get_encryption_key(),
             },
         )
         if row and row.get("response_data_decrypted") :
@@ -1518,7 +1516,6 @@ class SyncSupabaseStorage :
                 "request_action" : request_action,
                 "request_screen" : request_screen,
                 "request_data"   : _canonical_json(request_data),
-                "secret_key"     : get_encryption_key(),
             },
         )
     
@@ -1547,7 +1544,6 @@ class SyncSupabaseStorage :
                 "latency_ms"      : latency_ms,
                 "error_code"      : error_code,
                 "error_message"   : error_message,
-                "secret_key"      : get_encryption_key(),
             },
         )
     
@@ -1564,7 +1560,6 @@ class SyncSupabaseStorage :
                 "flow_token_hash"   : flow_token_hash,
                 "completion_message" : completion_message,
                 "completion_data"   : _canonical_json(completion_data),
-                "secret_key"        : get_encryption_key(),
             },
         )
     
@@ -2661,7 +2656,6 @@ class AsyncSupabaseStorage :
                     if ( completion_data is not None ) else None
                 ),
                 "last_error"      : _json_param(last_error),
-                "secret_key"      : get_encryption_key(),
             },
         )
     
@@ -2690,7 +2684,6 @@ class AsyncSupabaseStorage :
             {
                 "session_id"   : session_id,
                 "request_hash" : request_hash,
-                "secret_key"   : get_encryption_key(),
             },
         )
         if row and row.get("response_data_decrypted") :
@@ -2720,7 +2713,6 @@ class AsyncSupabaseStorage :
                 "request_action" : request_action,
                 "request_screen" : request_screen,
                 "request_data"   : _canonical_json(request_data),
-                "secret_key"     : get_encryption_key(),
             },
         )
     
@@ -2749,7 +2741,6 @@ class AsyncSupabaseStorage :
                 "latency_ms"      : latency_ms,
                 "error_code"      : error_code,
                 "error_message"   : error_message,
-                "secret_key"      : get_encryption_key(),
             },
         )
     
@@ -2766,7 +2757,6 @@ class AsyncSupabaseStorage :
                 "flow_token_hash"    : flow_token_hash,
                 "completion_message" : completion_message,
                 "completion_data"    : _canonical_json(completion_data),
-                "secret_key"         : get_encryption_key(),
             },
         )
     

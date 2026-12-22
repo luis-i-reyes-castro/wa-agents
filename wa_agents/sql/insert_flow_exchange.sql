@@ -5,7 +5,6 @@
   -- request_action : Flow endpoint action
   -- request_screen : Flow screen | null
   -- request_data  : canonical JSON string
-  -- secret_key    : ENCRYPTION_KEY
 
 INSERT INTO wa_agents.api_flow_data_exchanges (
   flow_waba,
@@ -21,7 +20,7 @@ VALUES (
   @request_hash,
   @request_action,
   @request_screen,
-  wa_agents.encrypt_text( @request_data, @secret_key)
+  @request_data::JSONB
 )
 ON CONFLICT ( session, request_hash)
   WHERE ( session IS NOT NULL )

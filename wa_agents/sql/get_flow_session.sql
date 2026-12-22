@@ -30,8 +30,9 @@ SELECT
     @secret_key
   )                            AS flow_token,
   CASE
-    WHEN session.session_state IS NULL THEN NULL
-    ELSE wa_agents.decrypt_text( session.session_state, @secret_key)
+    WHEN session.session_state IS NULL
+    THEN NULL
+    ELSE session.session_state::TEXT
   END                          AS session_state_data
 FROM
   wa_agents.api_phone_numbers AS num
