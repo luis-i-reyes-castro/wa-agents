@@ -32,6 +32,48 @@ An incremental migration preserves the shared public domain and public encryptio
 | `wa_agents.encrypt_text(data, key)` | Encrypts text with AES-256 and returns `BYTEA`. |
 | `wa_agents.decrypt_text(data, key)` | Decrypts the corresponding `BYTEA` and returns text. |
 
+## Encrypted Columns and `ENCRYPTION_KEY`
+
+`ENCRYPTION_KEY` is the shared application secret for column encryption in this project's database.
+The storage adapters in [`supabase.py`](../supabase.py) pass it as `secret_key` to SQL, which calls `wa_agents.encrypt_text()` or `wa_agents.decrypt_text()`.
+These helpers use `pgcrypto` PGP symmetric encryption with AES-256; encryption happens in PostgreSQL.
+The secret is shared across the project's WABAs, while each WABA has its own Flow RSA key pair.
+
+All tables below belong to `wa_agents`, and all listed columns are `BYTEA` encrypted directly with this database secret.
+
+| TABLE                      | COLUMN                  | PROTECTED VALUE / SCOPE | WRITE QUERIES |
+| -------------------------- | ----------------------- | ----------------------- | ------------- |
+| `api_embedded_signup_data` | `business_token`        | Embedded Signup access token for one WABA. | [`upsert_waba.sql`](upsert_waba.sql) |
+| `api_flow_encryption_keys` | `private_key_encrypted` | RSA private key for one WABA; its public key and fingerprint remain unencrypted. | [`upsert_flow_waba.sql`](upsert_flow_waba.sql) |
+| `api_flow_sessions`        | `flow_token_encrypted`  | Opaque launch token for one contact's Flow session. | [`create_flow_session.sql`](create_flow_session.sql) |
+| `api_flow_sessions`        | `session_state`         | Application state JSON for one Flow session. | [`create_flow_session.sql`](create_flow_session.sql), [`update_flow_session.sql`](update_flow_session.sql) |
+| `api_flow_sessions`        | `completion_data`       | Completion JSON for one Flow session, including data received through the completion webhook. | [`complete_flow_session.sql`](complete_flow_session.sql), [`update_flow_session.sql`](update_flow_session.sql) |
+| `api_flow_data_exchanges`  | `request_data`          | Decrypted endpoint request JSON, re-encrypted for database storage. | [`insert_flow_exchange.sql`](insert_flow_exchange.sql) |
+| `api_flow_data_exchanges`  | `response_data`         | Logical endpoint response JSON, encrypted for database storage and retry replay. | [`finish_flow_exchange.sql`](finish_flow_exchange.sql) |
+
+Embedded Signup administration functions `async_upsert_waba()` and `async_get_waba_token()` accept an explicit `secret_key` rather than loading the environment variable themselves.
+Their caller must supply the same secret that the messaging adapters load from `ENCRYPTION_KEY`.
+
+The normal read queries decrypt the business token, WABA private key, session token/state, and cached exchange response.
+`get_flow_session.sql` returns `completion_data` as ciphertext, and `get_flow_exchange.sql` returns `request_data` as ciphertext; reading those values as JSON requires an explicit `wa_agents.decrypt_text()` call with the same secret.
+Hashes, routing fields, statuses, and other metadata remain separately queryable; this table describes column encryption, not encryption of every database field or every copy of Flow data.
+
+### Relationship to Flow Endpoint Encryption
+
+The endpoint implementation in [`flows.py`](../flows.py) uses three distinct keys:
+
+1. **Database secret (`ENCRYPTION_KEY`):** encrypts every column listed above, including the WABA's stored RSA private key.
+2. **WABA RSA key pair:** the public key protects the ephemeral AES key carried in `encrypted_aes_key`; the worker uses the corresponding private key to recover that AES key.
+3. **Ephemeral AES key:** decrypts the endpoint's `encrypted_flow_data` using AES-GCM and encrypts the response for that exchange.
+
+For an incoming exchange, the worker first loads the WABA private key using `ENCRYPTION_KEY`, then recovers the ephemeral AES key and decrypts the request.
+It stores the resulting request JSON under `ENCRYPTION_KEY` and likewise encrypts the logical response separately for database storage and endpoint transport.
+The stored request and response bodies are therefore encrypted with the database secret, independently of the WABA RSA pair and the ephemeral AES key.
+
+Use the same existing `ENCRYPTION_KEY` in the worker, provisioning CLI, and listener that processes Flow completions.
+Changing the environment variable alone does not re-encrypt existing rows; rotating this secret requires re-encrypting the affected stored values and coordinating the processes that use them.
+Replacing a WABA RSA key pair is a separate operation and does not rotate the database secret or re-encrypt stored Flow session/exchange data.
+
 ## Domain and Enum Types
 
 | TYPE | ALLOWED VALUES OR RULE |
