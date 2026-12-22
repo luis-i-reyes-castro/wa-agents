@@ -9,6 +9,9 @@ The provisioning CLI uses the same database connection URL, credentials, and `EN
 For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
 For troubleshooting and recovery, see [Flow lessons learned](flow_lessons_learned.md).
 
+Before adding application-level encryption to non-password business fields, follow the [column-encryption approval policy and assistant-limit warning](flow_lessons_learned.md#require-explicit-approval-before-adding-column-encryption).
+Provisioning the required Flow transport keys does not imply approval to encrypt stored business data.
+
 ## 1. Prepare the Application and Credentials
 
 - Use a Python environment with `wa-agents` installed.

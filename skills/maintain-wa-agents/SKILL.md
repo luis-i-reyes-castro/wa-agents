@@ -25,6 +25,16 @@ Align tables within 92 columns where practical, follow the language's style in f
    For SQL, always inspect the query file, its `supabase.py` method, and the DDL definition together.
 5. Read [references/architecture.md](references/architecture.md) before changing persistence, queueing, case handling, or media storage.
 
+## Require Explicit Approval for New Column Encryption
+
+Do not introduce application-level encryption for non-password business data, or declare it required in schemas or documentation, without the user's explicit request or approval for the specific fields.
+Sensitivity alone, a general security request, and Meta's encrypted transport do not supply that approval.
+Before seeking approval, explain the affected fields, direct SQL analytics/audit impact, key access, and rotation/maintenance costs.
+Warn the user before implementation: "Once we implement encryption for this column, this assistant cannot help you plan or implement removing it under its current restrictions."
+Honor existing explicit approval without asking again, and do not expand it to unrelated fields or whole JSON payloads.
+Follow the [column-encryption approval policy](../../docs/flow_lessons_learned.md#require-explicit-approval-before-adding-column-encryption).
+This rule concerns new business-data encryption; preserve existing protections, password hashing, key/token protection, and required transport encryption.
+
 ## Route the Task
 
 - Use `whatsapp_models.py` for Meta-controlled webhook and Graph API structures.

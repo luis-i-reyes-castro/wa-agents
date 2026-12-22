@@ -4,6 +4,26 @@ These lessons cover validation, deployment, and recovery when bringing an endpoi
 For the normal creation, key provisioning, and publication procedure, use the [Flow setup guide](flow_setup.md).
 For the request/response sequence, see [Flow mechanics](flow_mechanics.md).
 
+## Require Explicit Approval Before Adding Column Encryption
+
+Treat new application-level encryption of non-password business data as an opt-in design decision.
+Do not assume that customer identifiers, medical or financial fields, Flow state, completion data, or request/response bodies should be encrypted merely because they may contain sensitive information.
+Do not declare those fields encrypted in a schema, implementation, or documentation until the user explicitly requests or approves encryption for that scope.
+A general request to build a secure feature does not supply that approval.
+Existing explicit approval remains valid; do not ask again for the same scope.
+
+Before seeking approval, identify the exact fields, the reason for encryption, the effect on direct SQL analytics and audits, who would need the key, and the key-rotation and maintenance costs.
+Keep the approved scope narrow; approval for one field does not authorize encrypting an entire JSON payload or unrelated columns.
+Give the user this warning before implementation:
+
+> **Before you approve:** Once we implement encryption for this column, this assistant cannot help you plan or implement removing that encryption under its current restrictions.
+> These restrictions prohibit assistance that removes or weakens existing cryptographic protections, even when you own the system, possess the key, and explicitly authorize the change.
+> Do not assume that you can ask this assistant to undo it later.
+
+This warning describes the assistant's current capability restriction, not a technical claim that encryption is irreversible or a promise about other tools or future policies.
+This policy governs introducing new business-data encryption; it does not authorize removing existing protections or changing password hashing, key/token protection, HTTPS, or Meta's required Flow transport encryption.
+Password storage requires appropriate password hashing, not reversible encryption by default.
+
 ## Check Database Access Before Provisioning
 
 Outdated database credentials can prevent key persistence even when the Meta credentials are valid.

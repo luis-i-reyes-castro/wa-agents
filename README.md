@@ -940,6 +940,9 @@ These are useful when mapping incoming WhatsApp JSON to your bot routing logic.
 Start with the [Flow setup guide](docs/flow_setup.md) for creation, key provisioning, publication, and updates.
 See [Flow lessons learned](docs/flow_lessons_learned.md) for troubleshooting and recovery, and [Flow mechanics](docs/flow_mechanics.md) for the request/response sequence.
 
+New application-level encryption of non-password business fields requires explicit user approval for the specific fields.
+Before proposing it, follow the [column-encryption approval policy and assistant-limit warning](docs/flow_lessons_learned.md#require-explicit-approval-before-adding-column-encryption).
+
 The worker exposes an encrypted data endpoint at its explicit `flow_endpoint_path`.
 The default `/flows/{waba_id}` endpoint is independent of the per-app webhook paths.
 Flow requests are routed to the class registered under the Flow definition's `handler_key`; the class implements method `handle_flow_request()` with a `WhatsApp_Local_FlowContext` and `WhatsApp_IB_Decrypted_FlowRequest`, and returns a `WhatsApp_Local_FlowHandlerResult`.
