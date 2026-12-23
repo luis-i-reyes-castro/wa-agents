@@ -1,6 +1,6 @@
 # Flow administration API
 
-`WhatsAppAPIWorker` and `WhatsAppAPIServer` expose `POST /admin/flows` to run the existing `wa_agents.flows` commands inside the service.
+`WhatsAppAPIWorker` and `WhatsAppAPIServer` expose `GET /admin/health` to verify admin access and `POST /admin/flows` to run the `wa_agents.flows` commands inside the service.
 This supports deployments where only the container can reach PostgreSQL.
 No schema changes or migration tables are required.
 
@@ -12,7 +12,7 @@ The same token also authorizes the [contact maintenance API](maintenance_admin.m
 The worker must also have its existing database credentials, `WA_TOKEN`, and, for provisioning, the shared `ENCRYPTION_KEY`.
 Clients need only the admin token; they do not need database access or Meta credentials.
 
-Route `/admin/flows` to the worker and allow the Authorization header and JSON request body through the proxy.
+Route `/admin/health` and `/admin/flows` to the worker and allow the Authorization header and JSON request body through the proxy.
 The separate Meta data endpoint `/flows/{waba_id}` keeps its existing encrypted protocol and does not require `ADMIN_TOKEN`.
 Configure the proxy/client timeout to accommodate the operation; the service limits each command to 300 seconds.
 
@@ -20,6 +20,21 @@ An unset, empty, or whitespace-only `ADMIN_TOKEN` disables execution and returns
 Missing or incorrect bearer credentials return HTTP 401.
 Invalid request fields return HTTP 422.
 Timed-out commands return HTTP 504; a timeout can occur after partial changes, so inspect the Flow before retrying.
+
+## Verify the server and credentials
+
+Before making changes, call the authenticated verification endpoint:
+```bash
+curl --silent --show-error --fail-with-body --connect-timeout 10 --max-time 30 \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$WORKER_URL/admin/health"
+```
+HTTP 200 with `authenticated: true` confirms that the service accepted this token.
+The response identifies the application using `service` (its FastAPI title), `worker_configuration` (the requested worker configuration name, or null), `handler_keys`, and `flow_endpoint_path`.
+Compare these with the intended deployment; names shared by staging and production do not distinguish those environments, so also verify the deployment URL.
+The endpoint performs no database or Meta calls and returns `Cache-Control: no-store`.
+It verifies reachability, identity, and admin authentication; it does not establish database readiness, Meta credentials, or Flow health.
+Use `/healthz` for worker/database readiness and the `health-check` Flow operation for a particular Flow.
 
 ## Request and response
 
@@ -29,6 +44,7 @@ The request is a JSON object containing `operation` and `display_phone_number`, 
   The handler key also supplies the Flow name and key and must start with an ASCII letter or digit and contain only ASCII letters, digits, underscores, dots, and hyphens.
   Supply `endpoint_base_uri` for a definition that declares `data_api_version`.
 - `publish`, `health-check`, and `download`: require `flow_name`.
+- `reprovision-keys`: requires `flow_name`; replaces the WABA key pair in the database and uploads the public key to the selected phone, preserving the existing Flow.
 - `update` and `compare`: require `flow_name` and `flow_json`.
 
 `flow_json` is a string containing the complete UTF-8 JSON file, rather than a filename or nested JSON object.
@@ -84,6 +100,26 @@ curl --silent --show-error --fail-with-body \
   --data-binary @- "$WORKER_URL/admin/flows"
 ```
 Use `health-check` in place of `publish` to check health from the service's network without publishing.
+
+To replace the keys for an existing draft or published Flow:
+```bash
+jq -n --arg number "$DISPLAY_PHONE_NUMBER" \
+  '{operation: "reprovision-keys", display_phone_number: $number, flow_name: "tia-01"}' |
+curl --silent --show-error --fail-with-body \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @- "$WORKER_URL/admin/flows"
+```
+This checks the active registration, key-write permissions, and the Flow's WABA and Meta status before replacing keys.
+It updates `api_flow_encryption_keys`, including the public key, fingerprint, and encrypted private key, then uploads and verifies the public key for the selected phone.
+It preserves the Flow ID, definition, endpoint, and registration; it does not publish or synchronize the saved Flow status.
+Successful stdout includes the WABA ID, selected phone ID, Flow ID, observed Meta status, new public-key fingerprint, and provisioning timestamp, without private-key material.
+
+The key pair is shared by all Flows in the WABA, but this operation uploads only to the selected phone number.
+If other numbers use this WABA's endpoint, coordinate uploading the same new public key to them; invoking this operation separately for each number generates different keys and does not synchronize them.
+Database persistence precedes the Meta upload and cannot be rolled back atomically with Meta; an error or timeout can leave the stored and uploaded keys out of sync.
+Inspect state before retrying, and run `health-check` after successful provisioning before publishing the existing draft.
+Each invocation generates a new pair; keep the existing service `ENCRYPTION_KEY` unchanged.
 
 To update the registered Flow and attempt publication:
 ```bash

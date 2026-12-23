@@ -3,11 +3,18 @@ Flow administration authentication and subprocess boundaries; no live services r
 """
 
 import asyncio
+import httpx
+import json
 import os
 import unittest
 
+from contextlib import (
+    redirect_stderr,
+    redirect_stdout,
+)
 from fastapi.responses import PlainTextResponse
 from fastapi.testclient import TestClient
+from io import StringIO
 from pathlib import Path
 from pydantic import ValidationError
 from types import SimpleNamespace
@@ -17,6 +24,7 @@ from unittest.mock import (
     patch,
 )
 
+from wa_agents import flows
 from wa_agents.api_server import WhatsAppAPIServer
 from wa_agents.api_worker import WhatsAppAPIWorker
 from wa_agents.flow_admin import (
@@ -36,6 +44,7 @@ class FlowAdminRouteTests (unittest.TestCase) :
 
         queue = SimpleNamespace(
             storage = SimpleNamespace(database_url = "postgresql://test"),
+            _fetch_one = AsyncMock(side_effect = AssertionError("Unexpected database I/O")),
         )
         self.worker = WhatsAppAPIWorker( handler_cls = Handler, queue = queue)
         self.client = TestClient(self.worker)
@@ -64,6 +73,9 @@ class FlowAdminRouteTests (unittest.TestCase) :
                 )
                 self.assertEqual( response.status_code, 401)
                 self.assertEqual( response.headers["www-authenticate"], "Bearer")
+                health = self.client.get( "/admin/health", headers = headers)
+                self.assertEqual( health.status_code, 401)
+                self.assertEqual( health.headers["www-authenticate"], "Bearer")
         self.run_command.assert_not_called()
 
     def test_missing_or_blank_configuration_fails_closed(self) -> None :
@@ -77,18 +89,70 @@ class FlowAdminRouteTests (unittest.TestCase) :
                 url = "/admin/flows", json = self.command, headers = self.headers,
             )
             self.assertEqual( response.status_code, 503)
+            health = self.client.get( "/admin/health", headers = self.headers)
+            self.assertEqual( health.status_code, 503)
+        self.run_command.assert_not_called()
+
+    def test_admin_health_identifies_service_without_external_io(self) -> None :
+
+        with patch("wa_agents.api_worker.SyncSupabaseStorage") as storage :
+            storage.return_value.get_api_worker_configuration.return_value = None
+            worker = WhatsAppAPIWorker(
+                title         = "TIA WhatsApp Worker",
+                configuration = "tia-wa-worker",
+                handler_cls   = Handler,
+                queue         = self.worker.queue,
+            )
+            storage.reset_mock()
+            response = TestClient(worker).get( "/admin/health", headers = self.headers)
+            storage.assert_not_called()
+        self.assertEqual( response.status_code, 200)
+        self.assertEqual( response.headers["cache-control"], "no-store")
+        self.assertEqual( response.json(), {
+            "authenticated"        : True,
+            "service"              : "TIA WhatsApp Worker",
+            "worker_configuration" : "tia-wa-worker",
+            "handler_keys"         : [ "test" ],
+            "flow_endpoint_path"   : "/flows/{waba_id}",
+        })
+        self.worker.queue._fetch_one.assert_not_called()
         self.run_command.assert_not_called()
 
     def test_authorized_command_uses_worker_database(self) -> None :
 
-        response = self.client.post(
-            url = "/admin/flows", json = self.command, headers = self.headers,
-        )
-        self.assertEqual( response.status_code, 200)
-        self.assertEqual( response.json(), self.run_command.return_value.model_dump())
-        self.run_command.assert_awaited_once_with(
-            FlowAdminCommand(**(self.command)), "postgresql://test",
-        )
+        for operation in ( "publish", "reprovision-keys" ) :
+            with self.subTest(operation = operation) :
+                self.run_command.reset_mock()
+                command = self.command | { "operation" : operation }
+                response = self.client.post(
+                    url = "/admin/flows", json = command, headers = self.headers,
+                )
+                self.assertEqual( response.status_code, 200)
+                self.assertEqual(
+                    response.json(), self.run_command.return_value.model_dump(),
+                )
+                self.run_command.assert_awaited_once_with(
+                    FlowAdminCommand(**command), "postgresql://test",
+                )
+
+    def test_reprovision_requires_auth_and_rejects_creation_options(self) -> None :
+
+        command = self.command | { "operation" : "reprovision-keys" }
+        response = self.client.post( "/admin/flows", json = command)
+        self.assertEqual( response.status_code, 401)
+        for changes in (
+            { "flow_name" : None },
+            { "handler_key" : "test" },
+            { "flow_json" : "{}" },
+            { "flow_category" : [ "OTHER" ] },
+            { "endpoint_base_uri" : "https://worker.example.com" },
+        ) :
+            with self.subTest(changes = changes) :
+                response = self.client.post(
+                    url = "/admin/flows", json = command | changes, headers = self.headers,
+                )
+                self.assertEqual( response.status_code, 422)
+        self.run_command.assert_not_called()
 
     def test_invalid_inputs_do_not_execute(self) -> None :
 
@@ -148,6 +212,13 @@ class FlowAdminRouteTests (unittest.TestCase) :
         )
         response = TestClient(server).post( "/admin/flows", json = self.command)
         self.assertEqual( response.status_code, 401)
+        health = TestClient(server).get("/admin/health")
+        self.assertEqual( health.status_code, 401)
+        health = TestClient(server).get( "/admin/health", headers = self.headers)
+        self.assertEqual( health.status_code, 200)
+        self.assertTrue(health.json()["authenticated"])
+        self.assertIsNone(health.json()["worker_configuration"])
+        self.run_command.assert_not_called()
 
 
 class FlowAdminExecutionTests (unittest.IsolatedAsyncioTestCase) :
@@ -156,7 +227,8 @@ class FlowAdminExecutionTests (unittest.IsolatedAsyncioTestCase) :
 
         content = '{\r\n  "version": "7.1", "screens": []\r\n}\r\n'
         for operation in (
-            "create-draft", "publish", "update", "health-check", "download", "compare",
+            "create-draft", "reprovision-keys", "publish", "update",
+            "health-check", "download", "compare",
         ) :
             with self.subTest(operation = operation) :
                 options = {
@@ -267,3 +339,138 @@ class FlowAdminExecutionTests (unittest.IsolatedAsyncioTestCase) :
                 }
                 with self.assertRaises(ValidationError) :
                     FlowAdminCommand.model_validate(data | changes)
+
+
+class FlowReprovisionTests (unittest.TestCase) :
+
+    def setUp(self) -> None :
+
+        self.storage = Mock(database_url = "postgresql://worker")
+        self.storage.get_wa_operator_by_display.return_value = {
+            "waba_id" : "123", "phone_number_id" : "456",
+        }
+        self.registration = {
+            "flow_id" : "789", "flow_key" : "test", "handler_key" : "test",
+        }
+        self.storage.get_active_flows_by_name.return_value = [ self.registration ]
+        self.metadata = {
+            "name" : "test", "status" : "DRAFT",
+            "whatsapp_business_account" : { "id" : "123" },
+            "endpoint_uri" : "https://worker.example.com/flows/123",
+        }
+        self.signature = "VALID"
+        self.generate = Mock(return_value = ( "private", "public", "f" * 64 ))
+        self.upload = Mock()
+        self.stdout = StringIO()
+        self.stderr = StringIO()
+
+        def graph_get( url, **kwargs) :
+
+            payload = (
+                { "data" : [ { "business_public_key_signature_status" : self.signature } ] }
+                if url.endswith("/whatsapp_business_encryption") else self.metadata
+            )
+            return httpx.Response( 200, json = payload)
+
+        self.graph_get = Mock(side_effect = graph_get)
+        self.graph_post = Mock(side_effect = AssertionError("Unexpected Flow mutation"))
+        for context in (
+            patch.multiple(
+                flows,
+                SyncSupabaseStorage    = Mock(return_value = self.storage),
+                generate_flow_key_pair = self.generate,
+                upload_flow_public_key = self.upload,
+                write_headers          = Mock(return_value = {}),
+            ),
+            patch.object( flows.httpx, "get", self.graph_get),
+            patch.object( flows.httpx, "post", self.graph_post),
+            patch.object( flows.sys, "argv", [
+                "flows", "--reprovision-keys",
+                "--display-phone-number=593999999999", "--flow-name=test",
+            ]),
+            redirect_stdout(self.stdout),
+            redirect_stderr(self.stderr),
+        ) :
+            self.enterContext(context)
+
+    def test_replaces_database_keys_and_uploads_without_changing_flow(self) -> None :
+
+        for status in ( "DRAFT", "PUBLISHED" ) :
+            with self.subTest(status = status) :
+                self.metadata["status"] = status
+                self.stdout.seek(0)
+                self.stdout.truncate()
+                self.storage.reset_mock()
+                self.upload.reset_mock()
+                flows.main()
+                self.storage.check_flow_waba_provisioning.assert_called_once_with("123")
+                self.storage.upsert_flow_waba.assert_called_once_with(
+                    "123", "public", "f" * 64, "private",
+                )
+                self.upload.assert_called_once_with( "456", "public")
+                self.storage.upsert_flow.assert_not_called()
+                self.graph_post.assert_not_called()
+                result = json.loads(self.stdout.getvalue())
+                self.assertEqual( result["flow_id"], "789")
+                self.assertEqual( result["flow_status"], status)
+                self.assertEqual( result["phone_number_ids"], [ "456" ])
+                self.assertEqual( result["public_key_fingerprint"], "f" * 64)
+                self.assertNotIn( "private", result)
+                self.assertIn( "shared WABA key", self.stderr.getvalue())
+
+    def test_missing_or_ambiguous_registration_stops_before_meta(self) -> None :
+
+        for matches in ( [], [ self.registration, self.registration ] ) :
+            with self.subTest(matches = len(matches)) :
+                self.storage.get_active_flows_by_name.return_value = matches
+                with self.assertRaises(SystemExit) as raised :
+                    flows.main()
+                self.assertEqual( raised.exception.code, 2)
+        self.graph_get.assert_not_called()
+        self.generate.assert_not_called()
+        self.upload.assert_not_called()
+
+    def test_key_preflight_failure_stops_before_meta_and_generation(self) -> None :
+
+        self.storage.check_flow_waba_provisioning.side_effect = RuntimeError("no access")
+        with self.assertRaisesRegex( SystemExit, "Database preflight failed") :
+            flows.main()
+        self.graph_get.assert_not_called()
+        self.generate.assert_not_called()
+        self.upload.assert_not_called()
+
+    def test_wrong_waba_or_ineligible_status_does_not_replace_keys(self) -> None :
+
+        for changes in (
+            { "whatsapp_business_account" : { "id" : "other" } },
+            { "status" : "DEPRECATED" },
+        ) :
+            with self.subTest(changes = changes) :
+                with patch.dict( self.metadata, changes) :
+                    with self.assertRaises(SystemExit) as raised :
+                        flows.main()
+                self.assertEqual( raised.exception.code, 2)
+        self.generate.assert_not_called()
+        self.upload.assert_not_called()
+        self.storage.upsert_flow_waba.assert_not_called()
+
+    def test_failed_database_write_does_not_upload(self) -> None :
+
+        self.storage.upsert_flow_waba.return_value = None
+        with self.assertRaisesRegex( RuntimeError, "Unable to persist") :
+            flows.main()
+        self.upload.assert_not_called()
+
+    def test_failed_upload_or_verification_reports_partial_completion(self) -> None :
+
+        for upload_error in ( httpx.ConnectError("unavailable"), None ) :
+            with self.subTest(upload_error = upload_error) :
+                self.upload.side_effect = upload_error
+                self.signature = "INVALID"
+                self.storage.reset_mock()
+                with self.assertRaisesRegex( RuntimeError, "Flow key") :
+                    flows.main()
+                self.storage.upsert_flow_waba.assert_called_once()
+                self.storage.upsert_flow.assert_not_called()
+                self.assertEqual( self.stdout.getvalue(), "")
+                self.assertIn( "may already have changed", self.stderr.getvalue())

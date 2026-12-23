@@ -360,8 +360,9 @@ class WhatsAppAPIWorker (FastAPI) :
         """
         Initialize worker state without initializing FastAPI.
         """
-        self.debug = debug
-        self.queue = queue
+        self.debug                = debug
+        self.queue                = queue
+        self.worker_configuration = configuration
         configured = (
             SyncSupabaseStorage(
                 self.queue.storage.database_url
@@ -505,6 +506,12 @@ class WhatsAppAPIWorker (FastAPI) :
             methods  = ["POST"],
         )
         self.add_api_route(
+            path         = "/admin/health",
+            endpoint     = self.admin_health,
+            methods      = [ "GET" ],
+            dependencies = [ Depends(self.require_admin_token) ],
+        )
+        self.add_api_route(
             path         = "/admin/flows",
             endpoint     = self.admin_flows,
             methods      = [ "POST" ],
@@ -570,6 +577,21 @@ class WhatsAppAPIWorker (FastAPI) :
             )
         
         return
+    
+    async def admin_health(self) -> JSONResponse :
+        """
+        Acknowledge admin authentication and identify the app without external I/O.
+        """
+        return JSONResponse(
+            content = {
+                "authenticated"        : True,
+                "service"              : self.title,
+                "worker_configuration" : self.worker_configuration,
+                "handler_keys"         : list(self.handler_keys),
+                "flow_endpoint_path"   : self.flow_endpoint_path,
+            },
+            headers = { "Cache-Control" : "no-store" },
+        )
     
     async def admin_flows(
         self,

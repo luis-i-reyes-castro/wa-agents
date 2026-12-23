@@ -75,6 +75,23 @@ Stdout contains JSON with `flow_id`, `flow_status: "DRAFT"`, `publication_pendin
 Stderr explains the endpoint configuration step and prints the next command.
 Keep the Flow name for publication and subsequent retries.
 
+### Replace keys for an existing Flow
+
+When keys need replacement, use the existing Flow registration instead of recreating the draft:
+```bash
+python -m wa_agents.flows \
+  --reprovision-keys \
+  --display-phone-number 593000000000 \
+  --flow-name support-handler
+```
+This accepts a draft or published Flow, checks its WABA, replaces the stored WABA key pair, and uploads and verifies the public key for the selected phone.
+It leaves the Flow ID, definition, endpoint, and registration unchanged and does not publish.
+All Flows in the WABA share the stored key pair; other numbers using that endpoint must receive the same public key through coordinated provisioning.
+Do not invoke this command separately for each number, because each invocation generates a different pair.
+Database and Meta updates are not atomic; inspect partial completion before retrying after failure, and run `--health-check` after success.
+The same operation is available through the [admin API](flow_admin.md) when only the service can reach the database.
+Keep the existing `ENCRYPTION_KEY`; this replaces the Flow RSA keys, not the database-encryption secret.
+
 ## 3. Clear Endpoint Filters and Publish
 
 Exempt the printed Flow endpoint from incoming payload filters so Meta's encrypted HTTPS POST requests reach the worker.

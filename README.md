@@ -119,6 +119,7 @@ A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 
 Set `ADMIN_TOKEN` on the worker or combined server to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/maintenance_admin.md).
 Without a nonblank token, these routes return HTTP 503 and cannot execute commands.
 See [Flow administration API](docs/flow_admin.md) for requests, authentication, and CLI output handling.
+Start with authenticated `GET /admin/health` to verify service identity and token acceptance without database or Meta calls.
 For Flows, inject the same existing `ENCRYPTION_KEY` into the worker and provisioning CLI.
 It is the shared database-encryption secret for credentials and launch tokens, not the RSA key pair used for Meta's encrypted Flow endpoint.
 `complete_flow_session()` stores completion JSON as `JSONB` before enqueueing the final `nfm_reply` message.
@@ -979,6 +980,7 @@ Subscribe the Meta app to both the `messages` and `flows` webhook fields.
 The handler key also supplies the Flow key and Meta Flow name; separate `--flow-key`, `--flow-name`, and `--flow-json` options are not accepted for draft creation.
 `--flow-category` defaults to `CUSTOMER_SUPPORT`; repeat it to supply multiple categories.
 `--publish` and `--update` continue resolving existing registrations through `--flow-name` and preserve their saved keys; `--update` requires `--flow-json`.
+Use [`--reprovision-keys`](docs/flow_setup.md#replace-keys-for-an-existing-flow) only to replace an existing Flow's shared WABA key pair in the database and upload it to the selected phone while preserving the Flow.
 `--endpoint-base-uri` is required when the JSON declares `data_api_version`; omit it for a Flow without a data endpoint.
 Supply only the public hostname or HTTPS origin, without a path; the command appends `/flows/<WABA_ID>` using the resolved WABA.
 A bare hostname is treated as HTTPS; a trailing slash is accepted.

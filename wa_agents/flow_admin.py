@@ -32,6 +32,7 @@ class FlowAdminCommand (BaseModel) :
     
     operation : Literal[
         "create-draft",
+        "reprovision-keys",
         "publish",
         "update",
         "health-check",

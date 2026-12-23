@@ -693,7 +693,7 @@ def check_flow_endpoint(
 
 def main() -> None :
     """
-    Create, update, publish, download, compare, or check a registered Flow
+    Create or manage a registered Flow, including its WABA's encryption keys
     """
     
     parser = argparse.ArgumentParser(
@@ -704,6 +704,11 @@ def main() -> None :
         "--create-draft",
         action = "store_true",
         help   = "Provision keys and register a draft; stop before endpoint checks",
+    )
+    mode.add_argument(
+        "--reprovision-keys",
+        action = "store_true",
+        help   = "Replace the WABA keys and upload to the selected phone; preserve the Flow",
     )
     mode.add_argument(
         "--publish",
@@ -788,6 +793,8 @@ def main() -> None :
     
     else :
         operation = (
+            "--reprovision-keys"
+            if args.reprovision_keys else
             "--compare"
             if args.compare else
             "--download"
@@ -885,6 +892,8 @@ def main() -> None :
             registered = matches[0]
             if args.update :
                 storage.check_flow_registration( waba_id, registered)
+            if args.reprovision_keys :
+                storage.check_flow_waba_provisioning(waba_id)
         else :
             if storage.get_active_flow( waba_id, args.handler_key) :
                 parser.error(
@@ -976,6 +985,31 @@ def main() -> None :
     elif endpoint_base_uri :
         endpoint_uri = f"{endpoint_base_uri}/flows/{waba_id}"
         result["endpoint_uri"] = endpoint_uri
+    
+    if args.reprovision_keys :
+        print(
+            "Replacing the shared WABA key pair in the database and uploading it "
+            "only to the selected phone number. Other numbers using this WABA's "
+            "endpoint must use the same public key. If this fails, the database "
+            "or Meta may already have changed; inspect state before retrying.",
+            file = sys.stderr,
+        )
+        result.update(
+            provision_flow_waba(
+                waba_id          = waba_id,
+                phone_number_ids = [ phone_number_id ],
+                database_url     = storage.database_url,
+            )
+        )
+        result.update(
+            flow_id     = flow_id,
+            flow_name   = flow_name,
+            flow_status = flow_status,
+        )
+        
+        print(json.dumps( result, indent = 2))
+        
+        return
     
     if args.download or args.compare :
         response = httpx.get(

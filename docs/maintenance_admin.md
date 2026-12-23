@@ -3,6 +3,7 @@
 The worker and combined server expose three POST endpoints using the same `Authorization: Bearer <ADMIN_TOKEN>` authentication as the [Flow administration API](flow_admin.md).
 Requests execute the existing maintenance scripts against the worker's configured database.
 No schema migration, new database objects, or additional environment variables are required.
+Before maintenance, use [GET /admin/health](flow_admin.md#verify-the-server-and-credentials) with that token to verify the service identity and admin authentication without changing data.
 
 ## Reset a contact
 
