@@ -5,6 +5,7 @@ FastAPI worker for normalized inbound WhatsApp messages.
 
 import asyncio
 import logging
+import os
 import time
 
 from collections.abc import (
@@ -22,7 +23,9 @@ from datetime import (
     timedelta,
 )
 from fastapi import (
+    Depends,
     FastAPI,
+    HTTPException,
     Request,
     status,
 )
@@ -30,11 +33,16 @@ from fastapi.responses import (
     JSONResponse,
     PlainTextResponse,
 )
+from fastapi.security import (
+    HTTPAuthorizationCredentials,
+    HTTPBearer,
+)
 from inspect import iscoroutinefunction
 from pydantic import (
     TypeAdapter,
     ValidationError,
 )
+from secrets import compare_digest
 from traceback import format_exc
 from typing import (
     Any,
@@ -52,6 +60,11 @@ from .case_handler_base import (
 from .database_queue import (
     AsyncWhatsAppDatabaseQueue,
     WhatsAppDatabaseQueue,
+)
+from .flow_admin import (
+    FlowAdminCommand,
+    FlowAdminResult,
+    run_flow_command,
 )
 from .flows import WhatsAppFlowEndpoint
 from .io_functions import async_fetch_media
@@ -477,12 +490,18 @@ class WhatsAppAPIWorker (FastAPI) :
     
     def register_worker_routes( self, *, include_diagnostics : bool) -> None :
         """
-        Register the Flow endpoint and optional standalone worker diagnostics.
+        Register Flow data/admin endpoints and optional standalone diagnostics.
         """
         self.add_api_route(
             path     = self.flow_endpoint_path,
             endpoint = self.flow_endpoint,
             methods  = ["POST"],
+        )
+        self.add_api_route(
+            path         = "/admin/flows",
+            endpoint     = self.admin_flows,
+            methods      = [ "POST" ],
+            dependencies = [ Depends(self.require_admin_token) ],
         )
 
         if not include_diagnostics :
@@ -505,6 +524,54 @@ class WhatsAppAPIWorker (FastAPI) :
         )
         
         return
+    
+    def require_admin_token(
+        self,
+        credentials : HTTPAuthorizationCredentials | None = Depends(
+            HTTPBearer( auto_error = False),
+        ),
+    ) -> None :
+        """
+        Fail closed when administration is unconfigured or unauthorized.
+        """
+        
+        token = os.environ.get( "ADMIN_TOKEN", "")
+        if not token.strip() :
+            raise HTTPException(
+                status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail      = f"In {here()}: Flow administration is not configured",
+            )
+        if (
+            ( credentials is None ) or
+            ( not compare_digest( credentials.credentials.encode(), token.encode()) )
+        ) :
+            raise HTTPException(
+                status_code = status.HTTP_401_UNAUTHORIZED,
+                detail      = f"In {here()}: Invalid admin credentials",
+                headers     = { "WWW-Authenticate" : "Bearer" },
+            )
+        
+        return
+    
+    async def admin_flows(
+        self,
+        command : FlowAdminCommand,
+    ) -> FlowAdminResult :
+        """
+        Execute a Flow CLI operation inside the worker service.
+        """
+        
+        try :
+            return await run_flow_command( command, self.queue.storage.database_url)
+        
+        except TimeoutError :
+            raise HTTPException(
+                status_code = status.HTTP_504_GATEWAY_TIMEOUT,
+                detail      = (
+                    f"In {here()}: Flow command timed out; changes may have completed. "
+                    "Check the Flow state before retrying."
+                ),
+            ) from None
     
     async def flow_endpoint(
         self,
