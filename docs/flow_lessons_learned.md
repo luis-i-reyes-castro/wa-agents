@@ -152,8 +152,8 @@ Persistent configuration includes businesses, phone numbers, case-handler routes
 Contact test state includes contact profiles, messaging and queue records, case-handler state and leases, Flow sessions, and session-bound exchanges.
 
 Routine testing should reset only contact test state.
-Do not use [`clean_slate.sql`](../.scripts/danger_zone/clean_slate.sql) for that purpose: it intentionally truncates both categories, including WABA keys and Flow definitions.
-Use [`reset_contact.sql`](../.scripts/danger_zone/reset_contact.sql) for one contact, or [`reset_phone_number.sql`](../.scripts/danger_zone/reset_phone_number.sql) for every contact under one WhatsApp phone number.
+Do not use the [clean-slate SQL](cleanup_and_decommissioning.md#clean-slate) for that purpose: it intentionally truncates both categories, including WABA keys and Flow definitions.
+Use [`reset_contact.sql`](../wa_agents/sql/reset_contact.sql) for one contact, or [`reset_phone_number.sql`](../wa_agents/sql/reset_phone_number.sql) for every contact under one WhatsApp phone number.
 
 Both reset scripts preserve businesses, phone numbers, contacts, synchronized WhatsApp Business app contact metadata, routes, WABA keys, Flow definitions, WABA-level health exchanges, and Flow webhook events.
 They delete the matching contacts' transient messaging and case-handler state.
@@ -161,7 +161,7 @@ The reset affects database state only; it does not delete messages from the user
 
 ## Recover After a Full Clean Slate
 
-`clean_slate.sql` removes the WABA's private key and Flow definitions.
+The [clean-slate SQL](cleanup_and_decommissioning.md#clean-slate) removes the WABA's private key and Flow definitions.
 Seeding businesses and handler routes does not recreate either one.
 Recovery requires:
 

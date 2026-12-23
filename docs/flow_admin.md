@@ -8,6 +8,7 @@ No schema changes or migration tables are required.
 
 Inject a strong secret as `ADMIN_TOKEN` into the worker, then send it as `Authorization: Bearer <ADMIN_TOKEN>` over HTTPS.
 This token grants access to all Flow administration operations for the service's database.
+The same token also authorizes the [contact maintenance API](maintenance_admin.md), including permanent conversation resets.
 The worker must also have its existing database credentials, `WA_TOKEN`, and, for provisioning, the shared `ENCRYPTION_KEY`.
 Clients need only the admin token; they do not need database access or Meta credentials.
 

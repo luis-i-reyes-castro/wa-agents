@@ -76,6 +76,7 @@ False preserves existing RLS settings, and true requires appropriate runtime pol
 The canonical DDL can be reapplied at the same schema version; use the version-controlled `wa_agents/sql/.migrations/` scripts to upgrade existing schemas.
 Apply the schema-names and durable-queue migrations before deploying the ECS recovery changes, with affected services stopped.
 The former preserves the shared public domain and encryption functions for other schemas that use them.
+Manual full-database cleanup and table removal are documented in [Cleanup and decommissioning](docs/cleanup_and_decommissioning.md).
 
 ### S3-compatible media storage
 
@@ -115,8 +116,8 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | `ENCRYPTION_KEY`  | Listener | Required when that process also reads or writes those encrypted credentials. Flow completion JSON does not use it. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
-Set `ADMIN_TOKEN` on the worker or combined server to enable authenticated Flow administration at `POST /admin/flows`.
-Without a nonblank token, this route returns HTTP 503 and cannot execute commands.
+Set `ADMIN_TOKEN` on the worker or combined server to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/maintenance_admin.md).
+Without a nonblank token, these routes return HTTP 503 and cannot execute commands.
 See [Flow administration API](docs/flow_admin.md) for requests, authentication, and CLI output handling.
 For Flows, inject the same existing `ENCRYPTION_KEY` into the worker and provisioning CLI.
 It is the shared database-encryption secret for credentials and launch tokens, not the RSA key pair used for Meta's encrypted Flow endpoint.

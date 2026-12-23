@@ -73,6 +73,13 @@ from .io_models import (
     WhatsApp_IB_MessageEcho,
     WhatsApp_IB_Profile,
 )
+from .maintenance_admin import (
+    CloseCasesRequest,
+    ContactMaintenanceRequest,
+    MaintenanceResult,
+    PhoneResetRequest,
+    run_maintenance_script,
+)
 from .supabase import (
     SyncSupabaseStorage,
     async_pooled_connection,
@@ -490,7 +497,7 @@ class WhatsAppAPIWorker (FastAPI) :
     
     def register_worker_routes( self, *, include_diagnostics : bool) -> None :
         """
-        Register Flow data/admin endpoints and optional standalone diagnostics.
+        Register Flow data, administrative endpoints, and optional standalone diagnostics.
         """
         self.add_api_route(
             path     = self.flow_endpoint_path,
@@ -503,6 +510,17 @@ class WhatsAppAPIWorker (FastAPI) :
             methods      = [ "POST" ],
             dependencies = [ Depends(self.require_admin_token) ],
         )
+        for path, endpoint in (
+            ( "/admin/reset-contact", self.admin_reset_contact ),
+            ( "/admin/reset-phone-number", self.admin_reset_phone_number ),
+            ( "/admin/close-cases-and-flow-sessions", self.admin_close_cases ),
+        ) :
+            self.add_api_route(
+                path         = path,
+                endpoint     = endpoint,
+                methods      = [ "POST" ],
+                dependencies = [ Depends(self.require_admin_token) ],
+            )
 
         if not include_diagnostics :
             return
@@ -539,7 +557,7 @@ class WhatsAppAPIWorker (FastAPI) :
         if not token.strip() :
             raise HTTPException(
                 status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail      = f"In {here()}: Flow administration is not configured",
+                detail      = f"In {here()}: Administration is not configured",
             )
         if (
             ( credentials is None ) or
@@ -572,6 +590,45 @@ class WhatsAppAPIWorker (FastAPI) :
                     "Check the Flow state before retrying."
                 ),
             ) from None
+    
+    async def admin_reset_contact(
+        self,
+        command : ContactMaintenanceRequest,
+    ) -> MaintenanceResult :
+        """
+        Permanently reset matching contacts' conversation state, preserving their routes.
+        """
+        return await run_maintenance_script(
+            operation    = "reset_contact",
+            command      = command,
+            database_url = self.queue.storage.database_url,
+        )
+    
+    async def admin_reset_phone_number(
+        self,
+        command : PhoneResetRequest,
+    ) -> MaintenanceResult :
+        """
+        Permanently reset conversation state on one active phone registration.
+        """
+        return await run_maintenance_script(
+            operation    = "reset_phone_number",
+            command      = command,
+            database_url = self.queue.storage.database_url,
+        )
+    
+    async def admin_close_cases(
+        self,
+        command : CloseCasesRequest,
+    ) -> MaintenanceResult :
+        """
+        Close matching cases and optionally supersede Flow sessions without deleting history.
+        """
+        return await run_maintenance_script(
+            operation    = "close_cases_and_flow_sessions",
+            command      = command,
+            database_url = self.queue.storage.database_url,
+        )
     
     async def flow_endpoint(
         self,
