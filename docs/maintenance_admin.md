@@ -1,9 +1,12 @@
 # Contact maintenance API
 
-The worker and combined server expose three POST endpoints using the same `Authorization: Bearer <ADMIN_TOKEN>` authentication as the [Flow administration API](flow_admin.md).
+With `enable_admin=True`, the worker and combined server expose three POST endpoints using the same `Authorization: Bearer <ADMIN_TOKEN>` authentication as the [Flow administration API](flow_admin.md).
+The constructor flag defaults to `False`, which leaves all admin routes unregistered and requires no admin token.
 Requests execute the existing maintenance scripts against the worker's configured database.
 No schema migration, new database objects, or additional environment variables are required.
 Before maintenance, use [GET /admin/health](flow_admin.md#verify-the-server-and-credentials) with that token to verify the service identity and admin authentication without changing data.
+Then call `GET /admin/db/health` and `GET /admin/maintenance/preflight?operation=reset-contact` (or the other maintenance operation name) to check connectivity and SQL-derived grants.
+The [database preflight](flow_admin.md#database-preflight) includes the registration-lock query as well as the selected script, reports missing privileges with HTTP 403, and does not perform cleanup or grant access.
 
 ## Reset a contact
 

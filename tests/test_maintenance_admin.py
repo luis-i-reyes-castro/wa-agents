@@ -59,7 +59,11 @@ class MaintenanceRouteTests (unittest.TestCase) :
         self.queue = SimpleNamespace(
             storage = SimpleNamespace(database_url = "postgresql://worker"),
         )
-        worker = WhatsAppAPIWorker( handler_cls = Handler, queue = self.queue)
+        worker = WhatsAppAPIWorker(
+            handler_cls  = Handler,
+            queue        = self.queue,
+            enable_admin = True,
+        )
         self.client = TestClient(worker)
         self.headers = { "Authorization" : "Bearer test-admin" }
         environment = patch.dict( os.environ, { "ADMIN_TOKEN" : "test-admin" })
@@ -130,6 +134,7 @@ class MaintenanceRouteTests (unittest.TestCase) :
     def test_combined_server_protects_maintenance_routes(self) -> None :
         
         server = WhatsAppAPIServer(
+            enable_admin = True,
             apps        = ( { "app" : "test", "id" : "123", "secret" : "secret" }, ),
             handler_cls = Handler,
             queue       = self.queue,

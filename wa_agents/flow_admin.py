@@ -23,6 +23,17 @@ from typing import (
 from sofia_utils.printing import get_qualname as here
 
 
+FlowAdminOperation = Literal[
+    "create-draft",
+    "reprovision-keys",
+    "publish",
+    "update",
+    "health-check",
+    "download",
+    "compare",
+]
+
+
 class FlowAdminCommand (BaseModel) :
     """
     A CLI operation with UTF-8 JSON content instead of server-side file paths.
@@ -30,15 +41,7 @@ class FlowAdminCommand (BaseModel) :
     
     model_config = ConfigDict( extra = "forbid")
     
-    operation : Literal[
-        "create-draft",
-        "reprovision-keys",
-        "publish",
-        "update",
-        "health-check",
-        "download",
-        "compare",
-    ]
+    operation : FlowAdminOperation
     display_phone_number : str = Field(min_length = 1)
     handler_key : str | None = Field(
         default = None,

@@ -116,10 +116,12 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | `ENCRYPTION_KEY`  | Listener | Required when that process also reads or writes those encrypted credentials. Flow completion JSON does not use it. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
-Set `ADMIN_TOKEN` on the worker or combined server to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/maintenance_admin.md).
-Without a nonblank token, these routes return HTTP 503 and cannot execute commands.
+Pass `enable_admin = True` to `WhatsAppAPIWorker` or `WhatsAppAPIServer` and set `ADMIN_TOKEN` to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/maintenance_admin.md).
+The constructor flag defaults to `False`: no admin routes are registered and no admin token is needed.
+When opted in, a missing or blank token makes the admin routes return HTTP 503.
 See [Flow administration API](docs/flow_admin.md) for requests, authentication, and CLI output handling.
 Start with authenticated `GET /admin/health` to verify service identity and token acceptance without database or Meta calls.
+Then use `GET /admin/db/health` for connectivity and the operation-specific [database privilege preflights](docs/flow_admin.md#database-preflight) before making changes.
 For Flows, inject the same existing `ENCRYPTION_KEY` into the worker and provisioning CLI.
 It is the shared database-encryption secret for credentials and launch tokens, not the RSA key pair used for Meta's encrypted Flow endpoint.
 `complete_flow_session()` stores completion JSON as `JSONB` before enqueueing the final `nfm_reply` message.

@@ -20,6 +20,13 @@ from sofia_utils.pydantic import NO_WS_str
 from .supabase import async_pooled_connection
 
 
+MAINTENANCE_SCRIPTS = {
+    "reset_contact"                 : "reset_contact.sql",
+    "reset_phone_number"            : "reset_phone_number.sql",
+    "close_cases_and_flow_sessions" : "close_cases_and_flow_sessions.sql",
+}
+
+
 class ContactMaintenanceRequest (BaseModel) :
     """
     Match one contact by wa_id or user_id on a business display number, or all numbers.
@@ -70,14 +77,11 @@ async def run_maintenance_script(
     Inputs use bound transaction-local settings, never SQL string interpolation.
     """
     
-    scripts = {
-        "reset_contact"                 : "reset_contact.sql",
-        "reset_phone_number"            : "reset_phone_number.sql",
-        "close_cases_and_flow_sessions" : "close_cases_and_flow_sessions.sql",
-    }
     sql_directory = Path(__file__).parent / "sql"
-    statement = ( sql_directory / scripts[operation] ).read_text(encoding = "utf-8")
-    statement = statement.replace(
+    
+    statement = Path( sql_directory / MAINTENANCE_SCRIPTS[operation] ).read_text(
+        encoding = "utf-8",
+    ).replace(
         "'<BUSINESS_DISPLAY_PHONE_NUMBER>'",
         "current_setting('wa_agents.admin_business_phone')",
     ).replace(

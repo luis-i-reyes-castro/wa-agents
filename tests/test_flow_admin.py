@@ -46,7 +46,9 @@ class FlowAdminRouteTests (unittest.TestCase) :
             storage = SimpleNamespace(database_url = "postgresql://test"),
             _fetch_one = AsyncMock(side_effect = AssertionError("Unexpected database I/O")),
         )
-        self.worker = WhatsAppAPIWorker( handler_cls = Handler, queue = queue)
+        self.worker = WhatsAppAPIWorker(
+            handler_cls = Handler, queue = queue, enable_admin = True,
+        )
         self.client = TestClient(self.worker)
         self.command = {
             "operation" : "publish", "display_phone_number" : "593999999999",
@@ -99,6 +101,7 @@ class FlowAdminRouteTests (unittest.TestCase) :
             storage.return_value.get_api_worker_configuration.return_value = None
             worker = WhatsAppAPIWorker(
                 title         = "TIA WhatsApp Worker",
+                enable_admin  = True,
                 configuration = "tia-wa-worker",
                 handler_cls   = Handler,
                 queue         = self.worker.queue,
@@ -206,6 +209,7 @@ class FlowAdminRouteTests (unittest.TestCase) :
     def test_combined_server_includes_protected_route(self) -> None :
 
         server = WhatsAppAPIServer(
+            enable_admin = True,
             apps        = ( { "app" : "test", "id" : "123", "secret" : "secret" }, ),
             handler_cls = Handler,
             queue       = self.worker.queue,

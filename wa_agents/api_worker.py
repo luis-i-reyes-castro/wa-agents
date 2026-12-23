@@ -53,6 +53,11 @@ from uuid import UUID
 from sofia_utils.printing import get_qualname as here
 from sofia_utils.pydantic import NO_WS_str
 
+from .admin_preflight import (
+    FLOW_SCRIPTS,
+    MaintenanceAdminOperation,
+    run_admin_preflight,
+)
 from .case_handler_base import (
     WhatsAppCaseHandlerClass,
     WhatsAppCaseHandlerObject,
@@ -63,6 +68,7 @@ from .database_queue import (
 )
 from .flow_admin import (
     FlowAdminCommand,
+    FlowAdminOperation,
     FlowAdminResult,
     run_flow_command,
 )
@@ -74,6 +80,7 @@ from .io_models import (
     WhatsApp_IB_Profile,
 )
 from .maintenance_admin import (
+    MAINTENANCE_SCRIPTS,
     CloseCasesRequest,
     ContactMaintenanceRequest,
     MaintenanceResult,
@@ -253,6 +260,7 @@ class WhatsAppAPIWorker (FastAPI) :
         *,
         configuration       : str | None = None,
         debug               : bool = False,
+        enable_admin        : bool = False,
         flow_endpoint_path  : str = "/flows/{waba_id}",
         handler_cls         : WhatsAppCaseHandlerClass | None = None,
         handler_classes     : Mapping[ str, WhatsAppCaseHandlerClass] | None = None,
@@ -265,6 +273,7 @@ class WhatsAppAPIWorker (FastAPI) :
         Initialize the WhatsApp database queue worker app. \\
         Args:
             debug               : Whether to emit debug output
+            enable_admin        : Register authenticated admin routes; requires ADMIN_TOKEN
             flow_endpoint_path  : Route for synchronous Flow data exchange
             handler_cls         : Case handler class invoked by the worker
             handler_classes     : Case handler classes keyed by their `HANDLER_KEY`
@@ -287,7 +296,10 @@ class WhatsAppAPIWorker (FastAPI) :
         kwargs.setdefault( "debug", debug)
         kwargs.setdefault( "lifespan", self.worker_lifespan)
         FastAPI.__init__( self, **kwargs)
-        self.register_worker_routes( include_diagnostics = True)
+        self.register_worker_routes(
+            include_diagnostics = True,
+            enable_admin        = enable_admin,
+        )
         
         return
     
@@ -496,7 +508,12 @@ class WhatsAppAPIWorker (FastAPI) :
         
         return
     
-    def register_worker_routes( self, *, include_diagnostics : bool) -> None :
+    def register_worker_routes(
+        self,
+        *,
+        include_diagnostics : bool,
+        enable_admin        : bool = False,
+    ) -> None :
         """
         Register Flow data, administrative endpoints, and optional standalone diagnostics.
         """
@@ -505,30 +522,48 @@ class WhatsAppAPIWorker (FastAPI) :
             endpoint = self.flow_endpoint,
             methods  = ["POST"],
         )
-        self.add_api_route(
-            path         = "/admin/health",
-            endpoint     = self.admin_health,
-            methods      = [ "GET" ],
-            dependencies = [ Depends(self.require_admin_token) ],
-        )
-        self.add_api_route(
-            path         = "/admin/flows",
-            endpoint     = self.admin_flows,
-            methods      = [ "POST" ],
-            dependencies = [ Depends(self.require_admin_token) ],
-        )
-        for path, endpoint in (
-            ( "/admin/reset-contact", self.admin_reset_contact ),
-            ( "/admin/reset-phone-number", self.admin_reset_phone_number ),
-            ( "/admin/close-cases-and-flow-sessions", self.admin_close_cases ),
-        ) :
-            self.add_api_route(
-                path         = path,
-                endpoint     = endpoint,
-                methods      = [ "POST" ],
-                dependencies = [ Depends(self.require_admin_token) ],
-            )
-
+        if enable_admin :
+            for method, path, endpoint in (
+                (
+                    "GET", "/admin/health",
+                    self.admin_health,
+                ),
+                (
+                    "GET", "/admin/db/health",
+                    self.admin_db_health,
+                ),
+                (
+                    "GET", "/admin/flows/preflight",
+                    self.admin_flow_preflight,
+                ),
+                (
+                    "GET", "/admin/maintenance/preflight",
+                    self.admin_maintenance_preflight,
+                ),
+                (
+                    "POST", "/admin/flows",
+                    self.admin_flows,
+                ),
+                (
+                    "POST", "/admin/reset-contact",
+                    self.admin_reset_contact,
+                ),
+                (
+                    "POST", "/admin/reset-phone-number",
+                    self.admin_reset_phone_number,
+                ),
+                (
+                    "POST", "/admin/close-cases-and-flow-sessions",
+                    self.admin_close_cases,
+                ),
+            ) :
+                self.add_api_route(
+                    path         = path,
+                    endpoint     = endpoint,
+                    methods      = [ method ],
+                    dependencies = [ Depends(self.require_admin_token) ],
+                )
+        
         if not include_diagnostics :
             return
         
@@ -591,6 +626,41 @@ class WhatsAppAPIWorker (FastAPI) :
                 "flow_endpoint_path"   : self.flow_endpoint_path,
             },
             headers = { "Cache-Control" : "no-store" },
+        )
+    
+    async def admin_db_health(self) -> JSONResponse :
+        """
+        Verify connectivity using the worker's database credentials.
+        """
+        return await run_admin_preflight(self.queue.storage.database_url)
+    
+    async def admin_flow_preflight(
+        self,
+        operation : FlowAdminOperation,
+    ) -> JSONResponse :
+        """
+        Check SQL-derived grants for one Flow CLI operation without running it.
+        """
+        return await run_admin_preflight(
+            database_url = self.queue.storage.database_url,
+            operation    = operation,
+            scripts      = FLOW_SCRIPTS[operation],
+        )
+    
+    async def admin_maintenance_preflight(
+        self,
+        operation : MaintenanceAdminOperation,
+    ) -> JSONResponse :
+        """
+        Check grants for registration locking and every branch of a maintenance script.
+        """
+        return await run_admin_preflight(
+            database_url = self.queue.storage.database_url,
+            operation    = operation,
+            scripts      = (
+                "admin_maintenance_preflight.sql",
+                MAINTENANCE_SCRIPTS[operation.replace( "-", "_")],
+            ),
         )
     
     async def admin_flows(

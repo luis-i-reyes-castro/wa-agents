@@ -1,18 +1,20 @@
 # Flow administration API
 
-`WhatsAppAPIWorker` and `WhatsAppAPIServer` expose `GET /admin/health` to verify admin access and `POST /admin/flows` to run the `wa_agents.flows` commands inside the service.
+With `enable_admin=True`, `WhatsAppAPIWorker` and `WhatsAppAPIServer` expose `GET /admin/health` to verify admin access and `POST /admin/flows` to run the `wa_agents.flows` commands inside the service.
 This supports deployments where only the container can reach PostgreSQL.
 No schema changes or migration tables are required.
 
 ## Authentication and deployment
 
-Inject a strong secret as `ADMIN_TOKEN` into the worker, then send it as `Authorization: Bearer <ADMIN_TOKEN>` over HTTPS.
+Set `enable_admin=True` in the worker or combined-server constructor and inject a strong secret as `ADMIN_TOKEN`, then send it as `Authorization: Bearer <ADMIN_TOKEN>` over HTTPS.
+The flag defaults to `False`; in that case all `/admin/*` routes are absent (HTTP 404), even if a token is set, and the application does not need `ADMIN_TOKEN`.
 This token grants access to all Flow administration operations for the service's database.
 The same token also authorizes the [contact maintenance API](maintenance_admin.md), including permanent conversation resets.
 The worker must also have its existing database credentials, `WA_TOKEN`, and, for provisioning, the shared `ENCRYPTION_KEY`.
 Clients need only the admin token; they do not need database access or Meta credentials.
 
 Route `/admin/health` and `/admin/flows` to the worker and allow the Authorization header and JSON request body through the proxy.
+Also route the three GET database preflight paths documented below.
 The separate Meta data endpoint `/flows/{waba_id}` keeps its existing encrypted protocol and does not require `ADMIN_TOKEN`.
 Configure the proxy/client timeout to accommodate the operation; the service limits each command to 300 seconds.
 
@@ -35,6 +37,53 @@ Compare these with the intended deployment; names shared by staging and producti
 The endpoint performs no database or Meta calls and returns `Cache-Control: no-store`.
 It verifies reachability, identity, and admin authentication; it does not establish database readiness, Meta credentials, or Flow health.
 Use `/healthz` for worker/database readiness and the `health-check` Flow operation for a particular Flow.
+
+## Database preflight
+
+All preflights use the same admin bearer token and the worker's configured database credentials.
+They open a bounded, read-only connection; they do not execute the Flow or maintenance scripts, acquire maintenance row locks, generate keys, contact Meta, or grant permissions.
+Start with the connectivity check:
+```bash
+curl --silent --show-error --fail-with-body \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$WORKER_URL/admin/db/health"
+```
+HTTP 200 returns `connected: true`, `database`, and `role` (PostgreSQL's effective `current_user`) after a trivial SELECT.
+Connection or database-query failures return HTTP 503 without exposing the connection string.
+
+Then check the operation you intend to run:
+```bash
+curl --silent --show-error --fail-with-body \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$WORKER_URL/admin/flows/preflight?operation=reprovision-keys"
+
+curl --silent --show-error --fail-with-body \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  "$WORKER_URL/admin/maintenance/preflight?operation=reset-contact"
+```
+The Flow preflight accepts the same seven operation names as `/admin/flows`.
+The maintenance preflight accepts `reset-contact`, `reset-phone-number`, or `close-cases-and-flow-sessions`.
+The required `operation` query parameter selects packaged files; clients cannot supply SQL, filenames, connection credentials, or an alternative role.
+No contact identifier or Flow definition is needed, because the check covers all branches of that operation.
+
+The response includes `operation`, `scripts`, `checks`, `missing`, and `privileges_ok`, along with database identity.
+Each check reports its object, object type, privilege, `object_exists`, `granted`, and whether row security is active.
+HTTP 200 with `privileges_ok: true` means the required grants were found.
+HTTP 403 with `privileges_ok: false` identifies missing grants or objects in `missing`; this is different from HTTP 401, which rejects the admin token.
+For example, SELECT access alone can pass `compare` but fails `create-draft` because its upserts also need INSERT and UPDATE; contact resets require DELETE.
+
+The implementation maps operations to their actual packaged query files, uses `pglast` to extract SQL from PL/pgSQL `DO` blocks, and uses `sqlglot` to analyze those statements.
+It includes conditional branches, subqueries, CTE source tables, upsert updates, and the UPDATE grant needed for maintenance's `FOR UPDATE` locks.
+It checks schema USAGE, table-level grants, and EXECUTE for schema-qualified functions called by those statements using PostgreSQL's [access privilege inquiry functions](https://www.postgresql.org/docs/current/functions-info.html#FUNCTIONS-INFO-ACCESS).
+Each privilege is tested separately; PostgreSQL treats a comma-separated privilege list as an ANY test, not an ALL test.
+Unsupported SQL or procedural constructs, including dynamic SQL, fail the analysis with HTTP 500 instead of reporting success.
+
+This is a conservative grant check for the packaged scripts, not a guarantee that an operation will succeed.
+It requires table-level SELECT on referenced tables and checks all branches, including Flow-session updates even when a later closure request sets `close_flow_sessions: false`.
+Function checks cover every matching overload by schema, name, and argument count; nested function bodies and triggers are not analyzed.
+Column-only grants, RLS policies, data constraints, live leases, sequence defaults introduced by schema customizations, encryption configuration, and Meta permissions are outside this check.
+Active RLS is reported, but its policies are not evaluated; check the operation's result as usual.
+No grants or schema changes are applied automatically, and a successful preflight does not prevent permissions or state changing before the actual operation.
 
 ## Request and response
 

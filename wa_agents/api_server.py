@@ -37,6 +37,7 @@ class WhatsAppAPIServer (
         *,
         apps               : tuple[ WhatsAppApp, ...],
         debug              : bool = False,
+        enable_admin       : bool = False,
         flow_endpoint_path : str  = "/flows/{waba_id}",
         handler_cls        : Type["AsyncWhatsAppCaseHandler"] | None = None,
         handler_classes    : dict[
@@ -55,6 +56,7 @@ class WhatsAppAPIServer (
         Args:
             apps               : Ordered app definitions with explicit callback names
             debug              : Whether to emit debug output
+            enable_admin       : Register authenticated admin routes; requires ADMIN_TOKEN
             flow_endpoint_path : Independent route for synchronous Flow data exchange
             handler_cls        : Case handler class invoked by the worker
             handler_classes    : Case handler classes keyed by their `HANDLER_KEY`
@@ -90,7 +92,10 @@ class WhatsAppAPIServer (
         FastAPI.__init__( self, **kwargs)
         
         self.register_listener_routes( include_diagnostics = False)
-        self.register_worker_routes( include_diagnostics = False)
+        self.register_worker_routes(
+            include_diagnostics = False,
+            enable_admin        = enable_admin,
+        )
         self.register_server_diagnostic_routes()
         
         self.validate_listener_routes()
