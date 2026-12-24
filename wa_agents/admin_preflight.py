@@ -30,7 +30,7 @@ from typing import (
 from sofia_utils.printing import get_qualname as here
 from sofia_utils.psycopg import load_sql_script
 
-from .maintenance_admin import MAINTENANCE_SCRIPTS
+from .admin_requests import MAINTENANCE_SCRIPTS
 
 
 MaintenanceAdminOperation = Literal[

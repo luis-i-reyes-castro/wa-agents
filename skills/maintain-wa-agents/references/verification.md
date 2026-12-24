@@ -5,6 +5,12 @@ destructive schema testing.
 
 ## Python and Reference Checks
 
+All tests and manual test scripts belong in the repository's `.tests/` directory.
+Do not recreate `tests/`.
+Run pytest from the repository root with `python -m pytest`; `pyproject.toml` sets `.tests/` as its discovery directory.
+For unittest suites, use `python -m unittest discover -s .tests`.
+Database suites that require `--database-url` must be run directly against a disposable database, for example `python .tests/test_admin_requests.py --database-url URL`.
+
 ```bash
 python -m compileall -q wa_agents
 rg -n "OLD_TABLE|old_method|OldModel" . ~/sofia-server ~/da-assistant

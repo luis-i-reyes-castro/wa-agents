@@ -1,4 +1,4 @@
--- PARAMS: Bound transaction-local settings populated by run_maintenance_script:
+-- PARAMS: Bound transaction-local settings populated by run_admin_request:
 --   wa_agents.admin_business_phone : NO_WS_str, display number or 'all'
 --   wa_agents.admin_contact        : NO_WS_str, or '' for a whole-phone reset
 --   wa_agents.admin_active_only    : boolean text, TRUE for a whole-phone reset

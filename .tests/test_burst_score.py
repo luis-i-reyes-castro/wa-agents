@@ -1,8 +1,8 @@
 """
 Burst-score integration and worker regression tests.
 
-Run unit tests with `python -m unittest discover -s tests`.
-Include database tests with `python tests/test_burst_score.py --database-url URL`
+Run unit tests with `python -m unittest discover -s .tests`.
+Include database tests with `python .tests/test_burst_score.py --database-url URL`
 after building abc_DDL.sql in a disposable PostgreSQL database.
 """
 

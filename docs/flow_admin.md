@@ -9,7 +9,7 @@ No schema changes or migration tables are required.
 Set `enable_admin=True` in the worker or combined-server constructor and inject a strong secret as `ADMIN_TOKEN`, then send it as `Authorization: Bearer <ADMIN_TOKEN>` over HTTPS.
 The flag defaults to `False`; in that case all `/admin/*` routes are absent (HTTP 404), even if a token is set, and the application does not need `ADMIN_TOKEN`.
 This token grants access to all Flow administration operations for the service's database.
-The same token also authorizes the [contact maintenance API](maintenance_admin.md), including permanent conversation resets.
+The same token also authorizes the [contact maintenance API](admin_requests.md), including permanent conversation resets.
 The worker must also have its existing database credentials, `WA_TOKEN`, and, for provisioning, the shared `ENCRYPTION_KEY`.
 Clients need only the admin token; they do not need database access or Meta credentials.
 

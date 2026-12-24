@@ -30,10 +30,10 @@ from wa_agents.admin_preflight import (
     run_admin_preflight,
     sql_privileges,
 )
+from wa_agents.admin_requests import MAINTENANCE_SCRIPTS
 from wa_agents.api_server import WhatsAppAPIServer
 from wa_agents.api_worker import WhatsAppAPIWorker
 from wa_agents.flow_admin import FlowAdminOperation
-from wa_agents.maintenance_admin import MAINTENANCE_SCRIPTS
 
 
 DATABASE_URL = None

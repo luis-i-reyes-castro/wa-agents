@@ -58,6 +58,14 @@ from .admin_preflight import (
     MaintenanceAdminOperation,
     run_admin_preflight,
 )
+from .admin_requests import (
+    MAINTENANCE_SCRIPTS,
+    AdminRequestResult,
+    CloseCasesRequest,
+    ContactMaintenanceRequest,
+    PhoneResetRequest,
+    run_admin_request,
+)
 from .case_handler_base import (
     WhatsAppCaseHandlerClass,
     WhatsAppCaseHandlerObject,
@@ -78,14 +86,6 @@ from .io_models import (
     WhatsApp_IB_Message,
     WhatsApp_IB_MessageEcho,
     WhatsApp_IB_Profile,
-)
-from .maintenance_admin import (
-    MAINTENANCE_SCRIPTS,
-    CloseCasesRequest,
-    ContactMaintenanceRequest,
-    MaintenanceResult,
-    PhoneResetRequest,
-    run_maintenance_script,
 )
 from .supabase import (
     SyncSupabaseStorage,
@@ -686,11 +686,11 @@ class WhatsAppAPIWorker (FastAPI) :
     async def admin_reset_contact(
         self,
         command : ContactMaintenanceRequest,
-    ) -> MaintenanceResult :
+    ) -> AdminRequestResult :
         """
         Permanently reset matching contacts' conversation state, preserving their routes.
         """
-        return await run_maintenance_script(
+        return await run_admin_request(
             operation    = "reset_contact",
             command      = command,
             database_url = self.queue.storage.database_url,
@@ -699,11 +699,11 @@ class WhatsAppAPIWorker (FastAPI) :
     async def admin_reset_phone_number(
         self,
         command : PhoneResetRequest,
-    ) -> MaintenanceResult :
+    ) -> AdminRequestResult :
         """
         Permanently reset conversation state on one active phone registration.
         """
-        return await run_maintenance_script(
+        return await run_admin_request(
             operation    = "reset_phone_number",
             command      = command,
             database_url = self.queue.storage.database_url,
@@ -712,11 +712,11 @@ class WhatsAppAPIWorker (FastAPI) :
     async def admin_close_cases(
         self,
         command : CloseCasesRequest,
-    ) -> MaintenanceResult :
+    ) -> AdminRequestResult :
         """
         Close matching cases and optionally supersede Flow sessions without deleting history.
         """
-        return await run_maintenance_script(
+        return await run_admin_request(
             operation    = "close_cases_and_flow_sessions",
             command      = command,
             database_url = self.queue.storage.database_url,

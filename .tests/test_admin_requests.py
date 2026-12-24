@@ -22,15 +22,15 @@ from sofia_utils.psycopg import (
     close_async_database_connection_pool,
     load_sql_script,
 )
-from wa_agents.api_server import WhatsAppAPIServer
-from wa_agents.api_worker import WhatsAppAPIWorker
-from wa_agents.maintenance_admin import (
+from wa_agents.admin_requests import (
+    AdminRequestResult,
     CloseCasesRequest,
     ContactMaintenanceRequest,
-    MaintenanceResult,
     PhoneResetRequest,
-    run_maintenance_script,
+    run_admin_request,
 )
+from wa_agents.api_server import WhatsAppAPIServer
+from wa_agents.api_worker import WhatsAppAPIWorker
 from wa_agents.supabase import async_pooled_connection
 
 
@@ -70,10 +70,10 @@ class MaintenanceRouteTests (unittest.TestCase) :
         environment.start()
         self.addCleanup(environment.stop)
         runner = patch(
-            "wa_agents.api_worker.run_maintenance_script", new_callable = AsyncMock,
+            "wa_agents.api_worker.run_admin_request", new_callable = AsyncMock,
         )
         self.runner = runner.start()
-        self.runner.return_value = MaintenanceResult(notices = [ "committed" ])
+        self.runner.return_value = AdminRequestResult(notices = [ "committed" ])
         self.addCleanup(runner.stop)
 
     def test_every_route_requires_same_authentication(self) -> None :
@@ -262,7 +262,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
     async def test_reset_contact_preserves_routes_keys_and_other_contacts(self) -> None :
         
         other = self.add_contact( self.phone, str(uuid4().int))
-        result = await run_maintenance_script(
+        result = await run_admin_request(
             "reset_contact", self.command, DATABASE_URL,
         )
         self.assertTrue(result.success)
@@ -286,7 +286,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         previous = self.add_contact( retired, self.identifier)
         second = self.add_contact( self.phone, str(uuid4().int))
         command = PhoneResetRequest(business_display_phone_number = self.number)
-        await run_maintenance_script( "reset_phone_number", command, DATABASE_URL)
+        await run_admin_request( "reset_phone_number", command, DATABASE_URL)
         self.assertEqual( self.count( "api_contact_profiles", self.contact), 0)
         self.assertEqual( self.count( "api_contact_profiles", second), 0)
         self.assertEqual( self.count( "api_contact_profiles", previous), 1)
@@ -296,7 +296,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         command = CloseCasesRequest(
             **(self.command.model_dump()), close_flow_sessions = False,
         )
-        result = await run_maintenance_script(
+        result = await run_admin_request(
             "close_cases_and_flow_sessions", command, DATABASE_URL,
         )
         self.assertIn( "Closed 1 case(s)", result.notices[0])
@@ -316,7 +316,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
             ( self.contact, ),
         ).fetchone(), ( "active", ))
         command.close_flow_sessions = True
-        await run_maintenance_script(
+        await run_admin_request(
             "close_cases_and_flow_sessions", command, DATABASE_URL,
         )
         self.assertEqual(self.db.execute(
@@ -330,7 +330,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         other_contact = self.add_contact( other_phone, self.identifier)
         self.command.business_display_phone_number = "all"
         self.command.contact_identifier = f"US.{self.identifier}"
-        await run_maintenance_script( "reset_contact", self.command, DATABASE_URL)
+        await run_admin_request( "reset_contact", self.command, DATABASE_URL)
         self.assertEqual( self.count( "api_contact_profiles", self.contact), 0)
         self.assertEqual( self.count( "api_contact_profiles", other_contact), 0)
 
@@ -338,13 +338,13 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         
         self.command.contact_identifier = "missing"
         with self.assertRaises(HTTPException) as error :
-            await run_maintenance_script( "reset_contact", self.command, DATABASE_URL)
+            await run_admin_request( "reset_contact", self.command, DATABASE_URL)
         self.assertEqual( error.exception.status_code, 409)
         retired = self.add_phone( self.number, "retired")
         self.add_contact( retired, self.identifier)
         self.command.contact_identifier = self.identifier
         with self.assertRaises(HTTPException) as error :
-            await run_maintenance_script( "reset_contact", self.command, DATABASE_URL)
+            await run_admin_request( "reset_contact", self.command, DATABASE_URL)
         self.assertEqual( error.exception.status_code, 409)
         self.assertEqual( self.count( "api_contact_profiles", self.contact), 1)
 
@@ -364,7 +364,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
             ) ),
         ) :
             with self.assertRaises(HTTPException) as error :
-                await run_maintenance_script( operation, command, DATABASE_URL)
+                await run_admin_request( operation, command, DATABASE_URL)
             self.assertEqual( error.exception.status_code, 409)
             self.assertIn( "active worker lease", error.exception.detail)
         self.assertEqual( self.count( "api_contact_profiles", self.contact), 1)
@@ -395,7 +395,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         identifier = "x'$$;--"
         target = self.add_contact( self.phone, identifier)
         self.command.contact_identifier = identifier
-        await run_maintenance_script( "reset_contact", self.command, DATABASE_URL)
+        await run_admin_request( "reset_contact", self.command, DATABASE_URL)
         self.assertEqual( self.count( "api_contact_profiles", target), 0)
         self.assertEqual( self.count( "api_contact_profiles", self.contact), 1)
 
@@ -410,7 +410,7 @@ class MaintenanceDatabaseTests (unittest.IsolatedAsyncioTestCase) :
         """)
         try :
             with self.assertRaises(HTTPException) :
-                await run_maintenance_script( "reset_contact", self.command, DATABASE_URL)
+                await run_admin_request( "reset_contact", self.command, DATABASE_URL)
             self.assertEqual( self.count( "case_handler_case_manifests", self.contact), 1)
             self.assertEqual( self.count( "api_inbound_messages", self.contact), 1)
             self.assertEqual( self.count( "api_flow_sessions", self.contact), 1)

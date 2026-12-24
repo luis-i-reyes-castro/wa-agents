@@ -56,7 +56,7 @@ class PhoneResetRequest (BaseModel) :
     business_display_phone_number : str = Field(pattern = r"^\+?[0-9]+$")
 
 
-class MaintenanceResult (BaseModel) :
+class AdminRequestResult (BaseModel) :
     """
     A committed script execution and any PostgreSQL notices it emitted.
     """
@@ -65,13 +65,15 @@ class MaintenanceResult (BaseModel) :
     notices : list[str]
 
 
-async def run_maintenance_script(
+async def run_admin_request(
     operation : Literal[
-        "reset_contact", "reset_phone_number", "close_cases_and_flow_sessions",
+        "close_cases_and_flow_sessions",
+        "reset_contact",
+        "reset_phone_number",
     ],
     command      : ContactMaintenanceRequest | CloseCasesRequest | PhoneResetRequest,
     database_url : str,
-) -> MaintenanceResult :
+) -> AdminRequestResult :
     """
     Lock the selected registrations, reject active workers, and commit one script.
     Inputs use bound transaction-local settings, never SQL string interpolation.
@@ -143,4 +145,4 @@ async def run_maintenance_script(
             detail      = f"In {here()}: {detail}",
         ) from None
     
-    return MaintenanceResult(notices = notices)
+    return AdminRequestResult(notices = notices)

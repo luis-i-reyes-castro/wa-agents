@@ -1,7 +1,7 @@
 # Cleanup and decommissioning
 
 Manual database cleanup and decommissioning SQL, moved unchanged from `.scripts/danger_zone/`.
-For routine contact cleanup that preserves configuration, use the [maintenance API](maintenance_admin.md), [contact reset](../wa_agents/sql/reset_contact.sql), or [phone-number reset](../wa_agents/sql/reset_phone_number.sql).
+For routine contact cleanup that preserves configuration, use the [maintenance API](admin_requests.md), [contact reset](../wa_agents/sql/reset_contact.sql), or [phone-number reset](../wa_agents/sql/reset_phone_number.sql).
 
 ## Clean slate
 
