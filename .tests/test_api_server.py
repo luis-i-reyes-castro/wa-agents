@@ -416,9 +416,9 @@ def test_apps_register_role_specific_routes_once() -> None :
     server_paths   = [ route.path for route in server.routes ]
 
     assert listener_paths.count("/first") == 2
-    assert "/webhook/flows/{waba_id}" not in listener_paths
+    assert "/flows/{waba_id}" not in listener_paths
     assert "/webhook" not in worker_paths
-    assert worker_paths.count("/webhook/flows/{waba_id}") == 1
+    assert worker_paths.count("/flows/{waba_id}") == 1
     assert server_paths.count("/first") == 2
     assert server_paths.count("/flows/{waba_id}") == 1
     for path in ( "/", "/healthz", "/debugz" ) :

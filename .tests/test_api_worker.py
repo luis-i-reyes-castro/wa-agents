@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 
+from contextlib import nullcontext
 from datetime import (
     UTC,
     datetime,
     timedelta,
 )
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -88,21 +90,26 @@ def test_legacy_worker_class_names_are_removed() -> None :
 class _AsyncQueueStub :
 
     def __init__(self) -> None :
-        self.item       = _queue_item()
-        self.contact_items = []
-        self.done_ids   = []
-        self.error_ids  = []
-        self.claimed_keys = None
-        self.contact_claims = []
-        self.pending_echo  = False
+        self.item                = _queue_item()
+        self.contact_items       = []
+        self.ingested_ids        = []
+        self.completed_ids       = []
+        self.deadlines           = {}
+        self.owner_tokens        = {}
+        self.error_ids           = []
+        self.claimed_keys        = None
+        self.contact_claims      = []
+        self.pending_echo        = False
         self.pending_echo_checks = []
-        self.released_leases = []
-        self.storage      = _StorageStub()
+        self.released_leases     = []
+        self.storage             = _StorageStub()
 
     async def claim_next( self, handler_keys) -> dict | None :
         self.claimed_keys = handler_keys
         item      = self.item
         self.item = None
+        if item :
+            self.owner_tokens[item["row_id"]] = item["owner_token"]
         return item
 
     async def claim_next_for_contact(
@@ -121,12 +128,44 @@ class _AsyncQueueStub :
         item = self.contact_items.pop(0)
         assert item["contact"] == contact
         assert item["row_id"] > after_row_id
-        return { **item, "owner_token" : owner_token }
+        self.owner_tokens[item["row_id"]] = owner_token
+        return { **(item), "owner_token" : owner_token }
 
-    async def mark_done( self, row_id : int) -> None :
-        self.done_ids.append(row_id)
+    def record_done(
+        self,
+        row_id          : int,
+        *,
+        owner_token,
+        ingested        : bool = False,
+        response_due_at : datetime | None = None,
+    ) -> None :
+        
+        assert owner_token == self.owner_tokens[row_id]
+        if ingested :
+            self.ingested_ids.append(row_id)
+        self.deadlines[row_id] = response_due_at
+        if response_due_at is None :
+            self.completed_ids.append(row_id)
 
-    async def mark_error( self, row_id : int) -> None :
+    async def mark_done(
+        self,
+        row_id          : int,
+        *,
+        owner_token,
+        ingested        : bool = False,
+        response_due_at : datetime | None = None,
+    ) -> None :
+        
+        self.record_done(
+            row_id          = row_id,
+            owner_token     = owner_token,
+            ingested        = ingested,
+            response_due_at = response_due_at,
+        )
+
+    async def mark_error( self, row_id : int, *, owner_token) -> None :
+        
+        assert owner_token == self.owner_tokens[row_id]
         self.error_ids.append(row_id)
 
     async def release_contact_lease(self, contact, owner_token) -> bool :
@@ -140,8 +179,37 @@ class _AsyncQueueStub :
 
 class _StorageStub :
 
+    database_url = "postgresql://unused"
+
     async def update_contact_burst_score( self, **_kwargs) -> None :
         return None
+
+
+@pytest.fixture
+def queue( monkeypatch) :
+    """
+    Isolate database I/O while exercising the worker's sync and async ingestion paths.
+    """
+    
+    queue      = _AsyncQueueStub()
+    sync_queue = SimpleNamespace(mark_done = queue.record_done)
+    monkeypatch.setattr(
+        target = api_worker,
+        name   = "sync_pooled_conection",
+        value  = lambda database_url : nullcontext(),
+    )
+    monkeypatch.setattr(
+        target = api_worker,
+        name   = "async_pooled_connection",
+        value  = lambda database_url : nullcontext(),
+    )
+    monkeypatch.setattr(
+        target = api_worker,
+        name   = "WhatsAppDatabaseQueue",
+        value  = lambda database_url : sync_queue,
+    )
+    
+    return queue
 
 
 class _ImmediateReplyHandler :
@@ -152,15 +220,10 @@ class _ImmediateReplyHandler :
         self.operator             = operator
         self.user                 = user
         self.kwargs               = kwargs
-        self.released             = False
         self.__class__.instances.append(self)
 
     def process_message( self, _message, _media_content = None) -> bool :
         return False
-
-    def release_contact_lease(self) -> bool :
-        self.released = True
-        return True
 
 
 class _AsyncImmediateReplyHandler :
@@ -171,15 +234,10 @@ class _AsyncImmediateReplyHandler :
         self.operator             = operator
         self.user                 = user
         self.kwargs               = kwargs
-        self.released             = False
         self.__class__.instances.append(self)
 
     async def process_message( self, _message, _media_content = None) -> bool :
         return False
-
-    async def release_contact_lease(self) -> bool :
-        self.released = True
-        return True
 
 
 class _RetailReplyHandler (_ImmediateReplyHandler) :
@@ -196,7 +254,6 @@ class _DelayedReplyHandler :
 
     def __init__( self, _operator, _user, **kwargs) -> None :
         self.kwargs               = kwargs
-        self.released             = False
         self.renewed              = False
         self.ran                  = False
         self.__class__.instances.append(self)
@@ -210,10 +267,6 @@ class _DelayedReplyHandler :
 
     def renew_contact_lease(self) -> bool :
         self.renewed = True
-        return True
-
-    def release_contact_lease(self) -> bool :
-        self.released = True
         return True
 
 
@@ -237,19 +290,19 @@ def test_queue_row_reconstructs_job_and_message() -> None :
     assert message.text.body == "Hola"
 
 
-def test_api_worker_releases_lease_after_ingest_reply() -> None :
+def test_api_worker_releases_lease_after_ingest_reply( queue) -> None :
     _ImmediateReplyHandler.instances.clear()
-    queue  = _AsyncQueueStub()
     worker = WhatsAppAPIWorker(
         handler_cls = _ImmediateReplyHandler,
         queue       = queue,
     )
 
     assert asyncio.run(worker._process_message()) is True
-    assert queue.done_ids == [ 1 ]
+    assert queue.ingested_ids == [ 1 ]
     assert queue.error_ids == []
     assert not worker._job_td
-    assert _ImmediateReplyHandler.instances[0].released is True
+    assert queue.released_leases == [ ( 31, queue.owner_tokens[1] ) ]
+    assert queue.completed_ids == [ 1 ]
     assert _ImmediateReplyHandler.instances[0].user.row_id == 31
     assert _ImmediateReplyHandler.instances[0].kwargs["route_by_phone_number"] == 7
     assert _ImmediateReplyHandler.instances[0].kwargs["silence_timeout"] is None
@@ -257,26 +310,25 @@ def test_api_worker_releases_lease_after_ingest_reply() -> None :
     assert queue.claimed_keys == ( "default", )
 
 
-def test_api_worker_supports_async_handler_methods() -> None :
+def test_api_worker_supports_async_handler_methods( queue) -> None :
     _AsyncImmediateReplyHandler.instances.clear()
-    queue  = _AsyncQueueStub()
     worker = WhatsAppAPIWorker(
         handler_cls = _AsyncImmediateReplyHandler,
         queue       = queue,
     )
 
     assert asyncio.run(worker._process_message()) is True
-    assert queue.done_ids == [ 1 ]
+    assert queue.ingested_ids == [ 1 ]
     assert queue.error_ids == []
     assert not worker._job_td
-    assert _AsyncImmediateReplyHandler.instances[0].released is True
+    assert queue.released_leases == [ ( 31, queue.owner_tokens[1] ) ]
+    assert queue.completed_ids == [ 1 ]
     assert _AsyncImmediateReplyHandler.instances[0].user.row_id == 31
     assert queue.claimed_keys == ( "default", )
 
 
-def test_api_worker_holds_lease_through_delayed_response() -> None :
+def test_api_worker_holds_lease_through_delayed_response( queue) -> None :
     _DelayedReplyHandler.instances.clear()
-    queue  = _AsyncQueueStub()
     worker = WhatsAppAPIWorker(
         handler_cls = _DelayedReplyHandler,
         queue       = queue,
@@ -287,7 +339,9 @@ def test_api_worker_holds_lease_through_delayed_response() -> None :
         ingest_handler = _DelayedReplyHandler.instances[0]
         jobs           = worker._job_td.get_all()
 
-        assert ingest_handler.released is False
+        assert queue.released_leases == []
+        assert queue.completed_ids == []
+        assert queue.deadlines[1] is not None
         assert len(jobs) == 1
         assert await worker._process_jobs(jobs) is True
 
@@ -298,13 +352,13 @@ def test_api_worker_holds_lease_through_delayed_response() -> None :
     response_handler = _DelayedReplyHandler.instances[1]
 
     assert response_handler.renewed is True
-    assert response_handler.released is True
+    assert queue.released_leases == [ ( 31, queue.owner_tokens[1] ) ]
+    assert queue.completed_ids == [ 1 ]
     assert not worker._job_td
 
 
-def test_api_worker_uses_configuration_timing(monkeypatch) -> None :
+def test_api_worker_uses_configuration_timing( queue, monkeypatch) -> None :
     _DelayedReplyHandler.instances.clear()
-    queue = _AsyncQueueStub()
     queue.item["response_delay_seconds"]     = 3
     queue.item["max_response_delay_seconds"] = 30
     queue.item["burst_decay_minutes"]        = 30
@@ -321,7 +375,7 @@ def test_api_worker_uses_configuration_timing(monkeypatch) -> None :
     assert asyncio.run(worker._process_message()) is True
     assert worker.poll_interval_busy == 0.1
     assert worker.poll_interval_idle == 2.0
-    timed = next(iter(worker._job_td.values()))
+    timed = list(worker._job_td.values())[0]
     assert timed.response_time == 13.0
     assert timed.job.silence_timeout == timedelta( minutes = 45)
     assert timed.job.case_stale_hours == 2
@@ -331,6 +385,7 @@ def test_api_worker_uses_configuration_timing(monkeypatch) -> None :
 
 
 def test_poll_intervals_use_configuration_before_class_defaults(
+    queue,
     monkeypatch,
 ) -> None :
     monkeypatch.setenv( "QUEUE_POLL_INTERVAL_BUSY", "9")
@@ -341,6 +396,7 @@ def test_poll_intervals_use_configuration_before_class_defaults(
             return {
                 "poll_interval_busy" : 0.25,
                 "poll_interval_idle" : 4,
+                "max_retries"        : 3,
             }
         return None
     
@@ -349,8 +405,6 @@ def test_poll_intervals_use_configuration_before_class_defaults(
         "get_api_worker_configuration",
         lookup,
     )
-    queue = _AsyncQueueStub()
-    queue.storage.database_url = "postgresql://unused"
     
     plain = WhatsAppAPIWorker(
         handler_cls = _ImmediateReplyHandler,
@@ -362,7 +416,7 @@ def test_poll_intervals_use_configuration_before_class_defaults(
     missing = WhatsAppAPIWorker(
         handler_cls = _ImmediateReplyHandler,
         queue       = queue,
-        server_name = "missing",
+        configuration = "missing",
     )
     assert missing.poll_interval_busy == 1.0
     assert missing.poll_interval_idle == 1.0
@@ -370,15 +424,16 @@ def test_poll_intervals_use_configuration_before_class_defaults(
     configured = WhatsAppAPIWorker(
         handler_cls = _ImmediateReplyHandler,
         queue       = queue,
-        server_name = "sofia",
+        configuration = "sofia",
     )
     assert configured.poll_interval_busy == 0.25
     assert configured.poll_interval_idle == 4.0
+    assert queue.max_retries == 3
     
     overridden = WhatsAppAPIWorker(
         handler_cls        = _ImmediateReplyHandler,
         queue              = queue,
-        server_name        = "sofia",
+        configuration      = "sofia",
         poll_interval_busy = 0.1,
         poll_interval_idle = 2.0,
     )
@@ -395,14 +450,13 @@ def test_api_worker_uses_configured_silence_timeout() -> None :
     assert job.silence_timeout == timedelta( minutes = 15)
 
 
-def test_newer_immediate_reply_cancels_delayed_response() -> None :
+def test_newer_immediate_reply_cancels_delayed_response( queue) -> None :
     class ImmediateSecondReplyHandler (_DelayedReplyHandler) :
 
         def process_message( self, message, _media_content = None) -> bool :
             return message.id != "wamid.SECOND="
 
     _DelayedReplyHandler.instances.clear()
-    queue = _AsyncQueueStub()
     queue.contact_items.append(
         _queue_item(
             row_id     = 2,
@@ -421,19 +475,19 @@ def test_newer_immediate_reply_cancels_delayed_response() -> None :
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1, 2 ]
+    assert queue.ingested_ids == [ 1, 2 ]
     assert not worker._job_td
-    assert ImmediateSecondReplyHandler.instances[-1].released is True
+    assert queue.released_leases == [ ( 31, queue.owner_tokens[2] ) ]
+    assert queue.completed_ids == [ 2 ]
 
 
-def test_newer_echo_cancels_delayed_response() -> None :
+def test_newer_echo_cancels_delayed_response( queue) -> None :
     class EchoAwareHandler (_DelayedReplyHandler) :
 
         def process_message( self, message, _media_content = None) -> bool :
             return not isinstance( message, WhatsApp_IB_MessageEcho)
 
     EchoAwareHandler.instances.clear()
-    queue = _AsyncQueueStub()
     echo  = _queue_item(
         row_id     = 2,
         message_id = 22,
@@ -456,15 +510,14 @@ def test_newer_echo_cancels_delayed_response() -> None :
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1, 2 ]
+    assert queue.ingested_ids == [ 1, 2 ]
     assert not worker._job_td
     assert sum(handler.ran for handler in EchoAwareHandler.instances) == 0
 
 
-def test_response_delay_debounces_contact_message_burst(monkeypatch) -> None :
+def test_response_delay_debounces_contact_message_burst( queue, monkeypatch) -> None :
     _DelayedReplyHandler.instances.clear()
     now    = [ 10.0 ]
-    queue  = _AsyncQueueStub()
     queue.item["response_delay_seconds"] = 5
     worker = WhatsAppAPIWorker(
         handler_cls = _DelayedReplyHandler,
@@ -486,7 +539,7 @@ def test_response_delay_debounces_contact_message_burst(monkeypatch) -> None :
         second["response_delay_seconds"] = 5
         queue.contact_items.append(second)
         assert await worker._process_pending_job_messages() == { 31 }
-        second_timed = next(iter(worker._job_td.values()))
+        second_timed = list(worker._job_td.values())[0]
         assert second_timed.job.queue_row_id == 2
         assert second_timed.job.owner_token == owner
         assert second_timed.response_time == 16.0
@@ -500,7 +553,7 @@ def test_response_delay_debounces_contact_message_burst(monkeypatch) -> None :
         third["response_delay_seconds"] = 5
         queue.contact_items.append(third)
         assert await worker._process_pending_job_messages() == { 31 }
-        latest_timed = next(iter(worker._job_td.values()))
+        latest_timed = list(worker._job_td.values())[0]
         assert latest_timed.job.queue_row_id == 3
         assert latest_timed.job.api_inbound_msg_id == 23
         assert latest_timed.response_time == 17.0
@@ -513,13 +566,15 @@ def test_response_delay_debounces_contact_message_burst(monkeypatch) -> None :
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1, 2, 3 ]
+    assert queue.ingested_ids == [ 1, 2, 3 ]
     assert queue.error_ids == []
     assert not worker._job_td
     assert sum(handler.ran for handler in _DelayedReplyHandler.instances) == 1
-    response_handler = next(
+    response_handlers = [
         handler for handler in _DelayedReplyHandler.instances if handler.ran
-    )
+    ]
+    assert len(response_handlers) == 1
+    response_handler = response_handlers[0]
     assert response_handler.kwargs["api_inbound_msg_id"] == 23
 
 
@@ -552,10 +607,9 @@ def test_delayed_response_deadlines_are_independent_per_contact() -> None :
     assert jobs[32] == api_worker.TimedHandlerJob( second, 11.0)
 
 
-def test_messages_after_quiet_period_start_a_new_burst(monkeypatch) -> None :
+def test_messages_after_quiet_period_start_a_new_burst( queue, monkeypatch) -> None :
     _DelayedReplyHandler.instances.clear()
     now    = [ 10.0 ]
-    queue  = _AsyncQueueStub()
     queue.item["response_delay_seconds"] = 5
     worker = WhatsAppAPIWorker(
         handler_cls = _DelayedReplyHandler,
@@ -583,11 +637,11 @@ def test_messages_after_quiet_period_start_a_new_burst(monkeypatch) -> None :
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1, 2 ]
+    assert queue.ingested_ids == [ 1, 2 ]
     assert sum(handler.ran for handler in _DelayedReplyHandler.instances) == 2
 
 
-def test_newer_message_failure_keeps_previous_delayed_response() -> None :
+def test_newer_message_failure_keeps_previous_delayed_response( queue) -> None :
     class FailingSecondMessageHandler (_DelayedReplyHandler) :
 
         def process_message( self, message, _media_content = None) -> bool :
@@ -596,7 +650,6 @@ def test_newer_message_failure_keeps_previous_delayed_response() -> None :
             return True
 
     FailingSecondMessageHandler.instances.clear()
-    queue = _AsyncQueueStub()
     queue.contact_items.append(
         _queue_item(
             row_id     = 2,
@@ -618,19 +671,22 @@ def test_newer_message_failure_keeps_previous_delayed_response() -> None :
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1 ]
+    assert queue.ingested_ids == [ 1 ]
     assert queue.error_ids == [ 2 ]
     assert len(worker._job_td) == 1
+    assert queue.released_leases == []
 
 
 def test_media_fetch_failure_marks_initial_row_error_and_releases(
+    queue,
     monkeypatch,
 ) -> None :
-    async def fail_fetch(_media_data) -> bytes :
+    async def fail_fetch( _media_data, *, operator_id, database_url) -> bytes :
+        assert operator_id == "123456789012345"
+        assert database_url == queue.storage.database_url
         raise RuntimeError("media download failed")
 
     _DelayedReplyHandler.instances.clear()
-    queue      = _AsyncQueueStub()
     queue.item = _media_queue_item()
     worker     = WhatsAppAPIWorker(
         handler_cls = _DelayedReplyHandler,
@@ -639,20 +695,22 @@ def test_media_fetch_failure_marks_initial_row_error_and_releases(
     monkeypatch.setattr( api_worker, "async_fetch_media", fail_fetch)
 
     assert asyncio.run(worker._process_message()) is True
-    assert queue.done_ids == []
+    assert queue.ingested_ids == []
     assert queue.error_ids == [ 1 ]
     assert not worker._job_td
-    assert _DelayedReplyHandler.instances[0].released is True
+    assert queue.released_leases == [ ( 31, queue.owner_tokens[1] ) ]
 
 
 def test_newer_media_fetch_failure_keeps_previous_delayed_response(
+    queue,
     monkeypatch,
 ) -> None :
-    async def fail_fetch(_media_data) -> bytes :
+    async def fail_fetch( _media_data, *, operator_id, database_url) -> bytes :
+        assert operator_id == "123456789012345"
+        assert database_url == queue.storage.database_url
         raise RuntimeError("media download failed")
 
     _DelayedReplyHandler.instances.clear()
-    queue = _AsyncQueueStub()
     queue.contact_items.append(
         _media_queue_item(
             row_id     = 2,
@@ -675,14 +733,14 @@ def test_newer_media_fetch_failure_keeps_previous_delayed_response(
 
     asyncio.run(run())
 
-    assert queue.done_ids == [ 1 ]
+    assert queue.ingested_ids == [ 1 ]
     assert queue.error_ids == [ 2 ]
     assert len(worker._job_td) == 1
+    assert queue.released_leases == []
 
 
-def test_api_worker_claims_and_dispatches_registered_handler_keys() -> None :
+def test_api_worker_claims_and_dispatches_registered_handler_keys( queue) -> None :
     _RetailReplyHandler.instances.clear()
-    queue                     = _AsyncQueueStub()
     queue.item["handler_key"] = "retail"
     worker                    = WhatsAppAPIWorker(
         queue           = queue,
@@ -726,8 +784,7 @@ def test_api_worker_rejects_invalid_handler_key(
         WhatsAppAPIWorker( queue = _AsyncQueueStub(), **kwargs)
 
 
-def test_single_handler_shorthand_aligns_queue_fallback_key() -> None :
-    queue  = _AsyncQueueStub()
+def test_single_handler_shorthand_aligns_queue_fallback_key( queue) -> None :
     worker = WhatsAppAPIWorker(
         handler_cls = _RetailReplyHandler,
         queue       = queue,

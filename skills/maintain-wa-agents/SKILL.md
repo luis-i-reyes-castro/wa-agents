@@ -68,7 +68,8 @@ This rule concerns new business-data encryption; preserve existing protections, 
 
 ## Track Live Migrations
 
-TIA already runs this package against a secured database, so upgrades to an existing installation are tracked migrations.
+This package runs in SOFIA and TIA's development and production databases; each installation has independent migration history.
+TIA production accepts pure SQL migration files and cannot run Python scripts.
 `wa_agents/sql/.migrations/` is version controlled, unlike sofia-server's ignored `backend/sql/.migrations/`.
 Include each migration in the repository with the package change that requires it.
 Never apply schema changes to that database, Supabase, or any other production database without an explicit request.
@@ -76,13 +77,31 @@ Never apply schema changes to that database, Supabase, or any other production d
 When a live-database migration is requested, add `wa_agents/sql/.migrations/YYYY-MM-DD_NN_short_description.sql`.
 `NN` is that date's sequence and starts at `01`.
 
-The first line of a proposed migration is exactly:
+Every new migration must be a standalone, self-recording SQL file containing one `DO` block.
+Declare the exact basename as `v_filename CONSTANT TEXT`; it must match the file on disk.
+Before executing the migration body, set `row_security` to `off`, acquire transaction-scoped advisory lock `874102639501`, and check `wa_agents.migrations` for that filename.
+Return without running the body when the filename already exists.
+Insert only `filename` after the body succeeds, inside the same block, so changes and the success record commit together.
 
-`-- MIGRATION EXECUTED SUCCESSFULLY: NO`
+Always separate the migration into three numbered comment sections, using the dashed separators and exact headings shown in [the maintenance bootstrap](../../wa_agents/sql/.migrations/2026-12-22_01_maintenance_tables.sql):
 
-Do not write a success banner before the user runs the file.
-After the user confirms that it executed successfully, change `NO` to `YES`.
-Leave `NO` when it was not run or it failed.
+1. `BLOCK 1: DE-DUPLICATION` checks the filename and returns if already applied.
+2. `BLOCK 2: MIGRATION CONTENTS` contains the actual schema or data changes.
+3. `BLOCK 3: MIGRATION REGISTRATION` records the filename after success.
+
+Keep declarations and shared lock/settings setup before these sections, and keep all sections inside the same transactional `DO` block.
+Only the first migration, `2026-12-22_01_maintenance_tables.sql`, adds `BLOCK 0 (SPECIAL CASE): CREATE MIGRATIONS TABLE` before block 1 so the history table exists for the duplicate check.
+Apply the bootstrap first on existing installations, either as pure SQL or through the optional SOFIA runner.
+
+The per-database `wa_agents.migrations` ledger is authoritative; do not add or update global success banners that cannot represent all three databases.
+Keep applied files unchanged and use a new migration filename for subsequent changes.
+Pure SQL execution leaves the history row's `sql` column null.
+`python -m wa_agents.maintenance migrate FILE.sql` executes the same SQL and only adds its exact contents to the row that the file records.
+The runner rejects a missing filename row or different already-recorded SQL contents; it can fill null contents after SQL-only execution without replaying the body.
+Both operations share a transaction; SQL files must omit transaction-control statements.
+Recording starts with `2026-12-22_01_maintenance_tables.sql`.
+Earlier migration files remain unchanged; do not replay or backfill them to populate the history table.
+Do not infer an installation's historical state from old success banners.
 
 ## Migration Execution Boundaries
 
@@ -99,6 +118,10 @@ Leave `NO` when it was not run or it failed.
   Reconcile with the intended final state; do not blindly rerun non-repeatable DDL or assume either complete rollback or complete success.
 
 ## Verify Proportionally
+
+Keep all repository tests and manual test scripts in the root `.tests/` directory.
+Do not create or restore a separate `tests/` directory; use `.tests/` in commands, documentation, and test discovery configuration.
+Pytest discovers `.tests/` through `pyproject.toml`; unittest requires `python -m unittest discover -s .tests`.
 
 Read [references/verification.md](references/verification.md) before validating a persistence or queue change.
 

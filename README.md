@@ -70,13 +70,92 @@ An explicit `database_url` passed to queue/storage constructors must point to th
 | `SUPABASE_DB_CONNECTION_URL_IPv6` | Alternative URL | Used only when the IPv4-named variable is unset or empty. |
 
 Apply `wa_agents/sql/abc_DDL.sql` to a new PostgreSQL 15+ database with `pgcrypto` available.
+**`abc_DDL.sql` always reflects the latest schema, including all migrations published with that version.**
+A database initialized from the current DDL on date X needs only subsequent schema changes from migrations dated >= X; do not replay older migrations.
+For migrations dated X itself, apply only changes introduced after the DDL version used for initialization.
 Types, domains, tables, and encryption functions are schema-qualified under `wa_agents`.
 The DDL's `enable_rls` boolean defaults to `FALSE`; set it to `TRUE` for a Supabase initialization that requires RLS.
 False preserves existing RLS settings, and true requires appropriate runtime policies or bypass/ownership in addition to SQL grants.
 The canonical DDL can be reapplied at the same schema version; use the version-controlled `wa_agents/sql/.migrations/` scripts to upgrade existing schemas.
-Apply the schema-names and durable-queue migrations before deploying the ECS recovery changes, with affected services stopped.
+For older databases missing the schema-names or durable-queue changes, apply those migrations before deploying the ECS recovery changes, with affected services stopped.
 The former preserves the shared public domain and encryption functions for other schemas that use them.
 Manual full-database cleanup and table removal are documented in [Cleanup and decommissioning](docs/cleanup_and_decommissioning.md).
+
+### Database maintenance
+
+Each database keeps its own migration history, independently of other installations.
+Migrations can run as pure SQL files or through the optional Python maintenance runner, depending on the deployment's execution constraints.
+Run the Python CLI from an installed checkout with the same database environment configuration as the application.
+The CLI loads `.env` from the current directory or its parents, following the existing provisioning CLI convention.
+Use a database owner or maintenance role with access to every affected row; maintenance disables row filtering so insufficient RLS access fails instead of silently skipping data.
+
+For an existing installation missing the maintenance tables, first execute `wa_agents/sql/.migrations/2026-12-22_01_maintenance_tables.sql` as pure SQL.
+Where Python scripts are supported, the optional runner can execute that same file and also save its contents:
+```bash
+python -m wa_agents.maintenance migrate \
+  wa_agents/sql/.migrations/2026-12-22_01_maintenance_tables.sql
+```
+Match the migration's `enable_rls` flag to the installation before its first execution.
+New databases receive these tables through `abc_DDL.sql` and do not need to replay the bootstrap migration.
+Their migration history starts empty and records only migrations applied after initialization.
+The bootstrap migration creates the history table before checking its own filename, then records itself upon success.
+
+Initialize the encrypted verification marker once, then check a supplied key:
+```bash
+python -m wa_agents.maintenance init-key-check
+python -m wa_agents.maintenance check-key
+```
+Both commands prompt for the key without displaying it; neither accepts keys in command-line arguments or reads `ENCRYPTION_KEY` automatically.
+Initialization verifies every value in the three existing encrypted columns before storing `wa-agents:key-check:v1` encrypted with that key.
+On a database without encrypted data, initialization establishes the supplied key as its first key.
+An existing marker is validated and never overwritten by initialization.
+The check compares the decrypted marker exactly and exits with `0` for valid, `1` for failed validation or another error, and `2` for an uninitialized marker.
+A validation failure can mean an incorrect key or damaged ciphertext; database access errors are reported separately.
+The check validates the marker, not every application row.
+The maintenance tables must exist before either command runs.
+
+To rotate the database secret:
+
+1. Stop every worker, listener, provisioning process, or other application that reads or writes the encrypted columns.
+2. Generate and save the replacement secret securely, keeping the old secret for retained backups.
+3. Run the command below and enter the current key, new key, and new-key confirmation.
+4. After a successful commit, update `ENCRYPTION_KEY` in every affected deployment, including callers that supply `secret_key` explicitly, and restart those services.
+
+```bash
+python -m wa_agents.maintenance rotate-key
+```
+Rotation requires an initialized marker and re-encrypts it with the three application columns in one transaction under table locks.
+Any decryption or update failure rolls back the transaction.
+The command does not edit `.env`, deployment secrets, or WABA RSA key pairs.
+Table locks only block writers during the transaction; services must remain stopped until their keys are updated.
+If the connection is lost during commit, keep services stopped and use `check-key` with the old and new keys to determine the committed state before retrying.
+
+Each tracked SQL migration declares its literal filename, acquires the shared advisory lock, and checks `wa_agents.migrations` before changing the schema or data.
+If the filename is already recorded, the migration skips its body.
+Otherwise, it inserts its filename only after the migration body succeeds, inside the same `DO` block.
+This works directly in a SQL editor without Python, even when the editor runs separate top-level statements on separate connections.
+Execute the entire block; failures roll back both the migration changes and its success record.
+Pure SQL execution leaves `wa_agents.migrations.sql` as `NULL`.
+
+The optional Python runner executes the same SQL file and then attaches its contents to the row recorded by that file:
+```bash
+python -m wa_agents.maintenance migrate path/to/migration.sql
+```
+The runner only updates the existing row's `sql` column with the exact UTF-8 file text; it does not insert filenames or decide whether the migration body should run.
+SQL execution and the contents update commit in the same transaction.
+It rejects files that do not record their actual filename and rejects changes when different SQL contents are already stored.
+When a file was previously executed through pure SQL, the runner skips its body through the SQL guard and fills the previously null contents without changing its ID or execution timestamp.
+Those attached contents describe the supplied file; a filename-only record cannot prove which exact historical contents were executed.
+Keep applied migration files unchanged and use a new filename for later changes.
+Both execution paths use the same transaction-scoped advisory lock, including when SQL-only and Python executions overlap.
+Migration files must consist of one transactional `DO` block: omit transaction-control statements such as `BEGIN`, `COMMIT`, and `ROLLBACK`; commands such as `VACUUM` and `CREATE INDEX CONCURRENTLY` are unsupported.
+The runner also executes the script inside a `DO` block so embedded transaction-control statements cannot commit early.
+It is not a sandbox for untrusted SQL or a mechanism for rolling back external side effects.
+Do not put secrets in migration files: their full contents are retained in the history table.
+The per-database history replaces global success-banner comments, which cannot represent independent installations.
+The self-recording convention starts with `2026-12-22_01_maintenance_tables.sql`; earlier migration files remain unchanged and outside this convention.
+Do not replay or backfill earlier migrations to populate the history table.
+All subsequent migrations must follow the self-recording convention.
 
 ### S3-compatible media storage
 
@@ -116,7 +195,7 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | `ENCRYPTION_KEY`  | Listener | Required when that process also reads or writes those encrypted credentials. Flow completion JSON does not use it. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
-Pass `enable_admin = True` to `WhatsAppAPIWorker` or `WhatsAppAPIServer` and set `ADMIN_TOKEN` to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/maintenance_admin.md).
+Pass `enable_admin = True` to `WhatsAppAPIWorker` or `WhatsAppAPIServer` and set `ADMIN_TOKEN` to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/admin_requests.md).
 The constructor flag defaults to `False`: no admin routes are registered and no admin token is needed.
 When opted in, a missing or blank token makes the admin routes return HTTP 503.
 See [Flow administration API](docs/flow_admin.md) for requests, authentication, and CLI output handling.
@@ -791,7 +870,7 @@ from wa_agents.case_handler_models import (
     load_media,
 )
 
-media   = load_media("tests/photo.jpg")
+media   = load_media(".tests/photo.jpg")
 context = [ HumanUserContentMsg( text = "Describe this issue.", media = media) ]
 
 resp = await agent.get_response(
@@ -819,7 +898,7 @@ transcriber = AsyncAgent( "transcriber", "google/gemini-3-flash-preview")
 transcriber.prompts = [
     "Transcribe the audio verbatim in its original language. Return only the transcript.",
 ]
-media   = load_media("tests/note.ogg")
+media   = load_media(".tests/note.ogg")
 context = [ HumanUserContentMsg( media = media) ]
 
 resp = await transcriber.get_response( context = context, load_audio = True)

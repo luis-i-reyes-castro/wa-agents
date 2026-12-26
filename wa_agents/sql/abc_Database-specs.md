@@ -46,6 +46,7 @@ All tables below belong to `wa_agents`, and all listed columns are `BYTEA` encry
 | `api_embedded_signup_data` | `business_token`        | Embedded Signup access token for one WABA. | [`upsert_waba.sql`](upsert_waba.sql) |
 | `api_flow_encryption_keys` | `private_key_encrypted` | RSA private key for one WABA; its public key and fingerprint remain unencrypted. | [`upsert_flow_waba.sql`](upsert_flow_waba.sql) |
 | `api_flow_sessions`        | `flow_token_encrypted`  | Opaque launch token for one contact's Flow session. | [`create_flow_session.sql`](create_flow_session.sql) |
+| `encryption_key_check`     | `marker_encrypted`     | Fixed verification marker for the database key. | [`maintenance.py`](../maintenance.py) |
 
 Embedded Signup administration functions `async_upsert_waba()` and `async_get_waba_token()` accept an explicit `secret_key` rather than loading the environment variable themselves.
 Their caller must supply the same secret that the messaging adapters load from `ENCRYPTION_KEY`.
@@ -73,6 +74,36 @@ The worker and provisioning CLI need `ENCRYPTION_KEY` to read and write private 
 Persisting a Flow completion does not.
 Changing the environment variable alone does not re-encrypt existing ciphertext; rotating this secret requires re-encrypting the remaining encrypted columns and coordinating the processes that use them.
 Replacing a WABA RSA key pair is a separate operation and does not rotate the database secret.
+
+### Key Verification and Maintenance History
+
+[`maintenance.py`](../maintenance.py) provides `init-key-check`, `check-key`, `rotate-key`, and `migrate` commands.
+See the [maintenance instructions](../../README.md#database-maintenance) for setup, execution, exit statuses, and deployment coordination.
+
+`wa_agents.encryption_key_check` has `id SMALLINT PRIMARY KEY CHECK (id = 1)` and `marker_encrypted BYTEA NOT NULL`.
+The primary key and check constraint permit at most one row; an empty table means the marker is uninitialized.
+Initialization first verifies every existing encrypted business token, WABA private key, and Flow launch token with the supplied key.
+On a database without encrypted values, it establishes that key for subsequent checks.
+The marker plaintext is exactly `wa-agents:key-check:v1`.
+An existing marker is never replaced by initialization.
+Rotation replaces its ciphertext atomically with the three application columns.
+The table has no foreign keys and belongs to dependency level zero.
+
+`wa_agents.migrations` has `id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY`, `created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()`, `filename TEXT NOT NULL UNIQUE`, and nullable `sql TEXT DEFAULT NULL`.
+Each database maintains its own history, independently of the other installations.
+Tracked migrations acquire the shared advisory lock, skip an already-recorded filename, and insert their filename after their body succeeds, all inside one `DO` block.
+The bootstrap migration creates this table before checking its own filename.
+The SQL file owns duplicate detection and success recording in both execution modes.
+The timestamp records the history insertion, just before commit.
+Pure SQL execution leaves `sql` null.
+The optional Python runner fills that column with the exact UTF-8 file text, including comments and line endings, in the same transaction as executing the SQL file.
+It rejects a missing filename record or conflicting non-null contents, rather than inserting a history row itself.
+Running it after SQL-only execution attaches the supplied contents without reapplying the migration or changing its original timestamp.
+Filename-only records do not verify historical file contents; applied files must remain unchanged.
+Recording starts with `2026-12-22_01_maintenance_tables.sql`; earlier files remain unchanged and are not replayed or backfilled into the history table.
+The table has no foreign keys and belongs to dependency level zero.
+Both maintenance tables follow the DDL's `enable_rls` setting and have no runtime RLS policies.
+Use a maintenance role with full row access and restrict direct writes to these tables to trusted administrators.
 
 ## Domain and Enum Types
 

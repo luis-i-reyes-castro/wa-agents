@@ -156,6 +156,33 @@ $function$, crypto_schema);
 
 
 /*
+MAINTENANCE
+*/
+CREATE TABLE IF NOT EXISTS wa_agents.migrations (
+  id          BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  filename    TEXT        NOT NULL,
+  sql         TEXT        DEFAULT NULL,
+
+  CONSTRAINT migrations_filename_unique
+    UNIQUE (filename)
+);
+
+CREATE TABLE IF NOT EXISTS wa_agents.encryption_key_check (
+  id                SMALLINT PRIMARY KEY,
+  marker_encrypted  BYTEA    NOT NULL,
+
+  CONSTRAINT encryption_key_check_singleton
+    CHECK ( id = 1 )
+);
+
+IF enable_rls THEN
+  ALTER TABLE wa_agents.migrations ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE wa_agents.encryption_key_check ENABLE ROW LEVEL SECURITY;
+END IF;
+
+
+/*
   =========================================================================================
   WHATSAPP API
   
