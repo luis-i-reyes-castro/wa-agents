@@ -206,6 +206,38 @@ END $tracked$;
             "SELECT business_token FROM wa_agents.api_embedded_signup_data"
         ).fetchone()[0])
 
+    def test_caller_owned_rotation_is_rolled_back_with_outer_transaction(self) -> None :
+        
+        self.seed_ciphertext()
+        initialize_key_check( DATABASE_URL, "old-key")
+        with connect(DATABASE_URL) as conn :
+            with self.assertRaises(RuntimeError) :
+                with conn.transaction() :
+                    rotate_key( conn, "old-key", "new-key")
+                    self.assertTrue(check_key( conn, "new-key"))
+                    raise RuntimeError("Rollback the caller's operation")
+            self.assertFalse(conn.closed)
+        self.assertTrue(check_key( DATABASE_URL, "old-key"))
+
+    def test_caller_owned_check_recovers_from_wrong_key(self) -> None :
+        
+        initialize_key_check( DATABASE_URL, "old-key")
+        with connect(DATABASE_URL) as conn :
+            with conn.transaction() :
+                self.assertFalse(check_key( conn, "wrong-key"))
+                self.assertTrue(check_key( conn, "old-key"))
+
+    def test_supplied_connection_requires_active_transaction(self) -> None :
+        
+        with connect( DATABASE_URL, autocommit = True) as conn :
+            for operation, args in [
+                ( check_key, ( "old-key", ) ),
+                ( initialize_key_check, ( "old-key", ) ),
+                ( rotate_key, ( "old-key", "new-key" ) ),
+            ] :
+                with self.assertRaises(ValueError) :
+                    operation( conn, *(args))
+
     def test_rotation_requires_marker_and_distinct_keys(self) -> None :
         
         for old, new in [ ( "old", "new" ), ( "", "new" ), ( "old", "old" ) ] :

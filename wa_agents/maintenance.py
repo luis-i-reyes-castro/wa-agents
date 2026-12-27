@@ -6,6 +6,8 @@ Run with a database owner or a role with full table access.
 import argparse
 import warnings
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dotenv import (
     find_dotenv,
     load_dotenv,
@@ -19,9 +21,9 @@ from psycopg import (
     Connection,
     Error as DatabaseError,
     connect,
-    sql,
 )
 from psycopg.errors import ExternalRoutineInvocationException
+from psycopg.pq import TransactionStatus
 
 from sofia_utils.printing import get_qualname as here
 from sofia_utils.psycopg import load_sql_script
@@ -38,6 +40,12 @@ WHERE
   id = 1;
 """
 
+SQL_SET_MAINTENANCE_OPTIONS = """
+SELECT
+  set_config( 'row_security', 'off', TRUE),
+  set_config( 'lock_timeout', '10s', TRUE);
+"""
+
 SQL_GET_KEY_MARKER = """
 SELECT
   wa_agents.decrypt_text( marker_encrypted, @key)
@@ -52,8 +60,8 @@ SELECT
   pg_advisory_xact_lock(@lock_id);
 """
 
-SQL_LOCK_ENCRYPTED_TABLES = """
-LOCK TABLE {tables} IN SHARE ROW EXCLUSIVE MODE;
+SQL_LOCK_ENCRYPTED_TABLE = """
+LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE;
 """
 
 SQL_VERIFY_ENCRYPTED_COLUMN = """
@@ -100,7 +108,7 @@ END $migration$;
 
 SQL_UPDATE_MIGRATION_SQL = """
 UPDATE
-  wa_agents.migrations
+  {schema}.migrations
 SET
   sql = @source
 WHERE
@@ -112,7 +120,7 @@ WHERE
 """
 
 
-KEY_MARKER        = "wa-agents:key-check:v1"
+KEY_MARKER        = "key-check:if-you-can-read-this-then-your-key-is-correct"
 ENCRYPTED_COLUMNS = (
     ( "api_embedded_signup_data", "business_token"        ),
     ( "api_flow_encryption_keys", "private_key_encrypted" ),
@@ -125,17 +133,46 @@ MAINTENANCE_LOCK   = 874102639501
 CONNECTION_OPTIONS = "-c row_security=off -c lock_timeout=10000"
 
 
-def check_key( database_url : str, key : str) -> bool | None :
+@contextmanager
+def _maintenance_connection(
+    database_url : str | Connection,
+) -> Iterator[Connection] :
     """
-    Compare the decrypted marker exactly; return None when no marker is initialized.
-    Decryption failure or a different marker returns False; access errors propagate.
+    Own a URL connection, or use a savepoint inside a caller-owned transaction.
+    Never commit or close a supplied connection; it must already be in a transaction.
     """
-    try :
+    if isinstance( database_url, Connection) :
+        if database_url.info.transaction_status != TransactionStatus.INTRANS :
+            raise ValueError(
+                f"In {here()}: The supplied connection needs an active transaction"
+            )
+        
+        with database_url.transaction() :
+            database_url.execute(
+                load_sql_script( sql_text = SQL_SET_MAINTENANCE_OPTIONS),
+            )
+            yield database_url
+    
+    else :
         with connect(
             conninfo        = database_url,
             connect_timeout = 10,
             options         = CONNECTION_OPTIONS,
         ) as conn :
+            yield conn
+
+
+def check_key(
+    database_url : str | Connection,
+    key          : str,
+) -> bool | None :
+    """
+    Compare the decrypted marker exactly; return None when no marker is initialized.
+    Decryption failure or a different marker returns False; access errors propagate.
+    A supplied connection must have an active caller-owned transaction.
+    """
+    try :
+        with _maintenance_connection(database_url) as conn :
             row = conn.execute(
                 load_sql_script(sql_text = SQL_CHECK_KEY),
                 { "key" : key, "marker" : KEY_MARKER },
@@ -147,19 +184,19 @@ def check_key( database_url : str, key : str) -> bool | None :
     return row[0] if row else None
 
 
-def initialize_key_check( database_url : str, key : str) -> bool :
+def initialize_key_check(
+    database_url : str | Connection,
+    key          : str,
+) -> bool :
     """
     Verify all existing ciphertext before establishing the marker, including on empty databases.
     Return False if the marker already exists and validates; never replace an existing marker.
+    A supplied connection must have an active caller-owned transaction.
     """
     if not key :
         raise ValueError(f"In {here()}: The encryption key must not be empty")
     
-    with connect(
-        conninfo        = database_url,
-        connect_timeout = 10,
-        options         = CONNECTION_OPTIONS,
-    ) as conn :
+    with _maintenance_connection(database_url) as conn :
         
         conn.execute(
             load_sql_script(sql_text = SQL_LOCK_MAINTENANCE),
@@ -168,23 +205,25 @@ def initialize_key_check( database_url : str, key : str) -> bool :
         _lock_encrypted_tables(conn)
         
         marker = conn.execute(
-            load_sql_script(sql_text = SQL_GET_KEY_MARKER), { "key" : key },
+            load_sql_script(sql_text = SQL_GET_KEY_MARKER),
+            { "key" : key },
         ).fetchone()
+        
         if marker :
             if marker[0] != KEY_MARKER :
                 raise ValueError(f"In {here()}: Key marker validation failed")
-            
             return False
         
         for table, column in ENCRYPTED_COLUMNS :
-            query = sql.SQL(load_sql_script(sql_text = SQL_VERIFY_ENCRYPTED_COLUMN)).format(
-                column = sql.Identifier(column),
-                table  = sql.Identifier( "wa_agents", table),
+            query = load_sql_script(
+                sql_text = SQL_VERIFY_ENCRYPTED_COLUMN,
+                column   = column,
+                table    = ( "wa_agents", table ),
             )
             conn.execute( query, { "key" : key }).fetchone()
         
         conn.execute(
-            load_sql_script(sql_text = SQL_INSERT_KEY_MARKER),
+            load_sql_script( sql_text = SQL_INSERT_KEY_MARKER),
             { "marker" : KEY_MARKER, "key" : key },
         )
     
@@ -195,66 +234,80 @@ def _lock_encrypted_tables( conn : Connection) -> None :
     """
     Block writers while checking or replacing the database's encrypted values.
     """
-    
-    tables = sql.SQL(", ").join(
-        sql.Identifier( "wa_agents", table)
-        for ( table, _ ) in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN )
-    )
-    conn.execute(
-        sql.SQL(load_sql_script(sql_text = SQL_LOCK_ENCRYPTED_TABLES)).format(tables = tables),
-    )
+    for table, _ in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN ) :
+        conn.execute(
+            load_sql_script(
+                sql_text = SQL_LOCK_ENCRYPTED_TABLE,
+                table    = ( "wa_agents", table ),
+            )
+        )
 
 
-def rotate_key( database_url : str, old_key : str, new_key : str) -> dict[ str, int] :
+def rotate_key(
+    database_url : str | Connection,
+    old_key      : str,
+    new_key      : str,
+) -> dict[ str, int] :
     """
     Re-encrypt the marker and every protected column atomically; return affected row counts.
     Stop all key-using services before calling and update their secrets before restarting.
+    A supplied connection must have an active transaction; the caller commits or rolls back.
     """
     if (
         ( not old_key        ) or
         ( not new_key        ) or
         ( old_key == new_key )
     ) :
-        raise ValueError(f"In {here()}: Supply two different, nonempty encryption keys")
+        raise ValueError(
+            f"In {here()}: Supply two different, nonempty encryption keys"
+        )
     
     counts = {}
-    with connect(
-        conninfo        = database_url,
-        connect_timeout = 10,
-        options         = CONNECTION_OPTIONS,
-    ) as conn :
+    with _maintenance_connection(database_url) as conn :
         
         conn.execute(
-            load_sql_script(sql_text = SQL_LOCK_MAINTENANCE),
+            load_sql_script( sql_text = SQL_LOCK_MAINTENANCE),
             { "lock_id" : MAINTENANCE_LOCK },
         )
         _lock_encrypted_tables(conn)
         
         marker = conn.execute(
-            load_sql_script(sql_text = SQL_GET_KEY_MARKER), { "key" : old_key },
+            load_sql_script( sql_text = SQL_GET_KEY_MARKER),
+            { "key" : old_key },
         ).fetchone()
         if not marker :
-            raise ValueError(f"In {here()}: Initialize the key marker before rotation")
+            raise ValueError(
+                f"In {here()}: Initialize the key marker before rotation"
+            )
         if marker[0] != KEY_MARKER :
-            raise ValueError(f"In {here()}: Key marker validation failed")
+            raise ValueError(
+                f"In {here()}: Key marker validation failed"
+            )
         
         for table, column in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN ) :
-            query = sql.SQL(load_sql_script(sql_text = SQL_ROTATE_ENCRYPTED_COLUMN)).format(
-                table  = sql.Identifier( "wa_agents", table),
-                column = sql.Identifier(column),
+            query = load_sql_script(
+                sql_text = SQL_ROTATE_ENCRYPTED_COLUMN,
+                table    = ( "wa_agents", table ),
+                column   = column,
             )
             counts[table] = conn.execute(
-                query, { "old_key" : old_key, "new_key" : new_key },
+                query,
+                { "old_key" : old_key, "new_key" : new_key },
             ).rowcount
     
     return counts
 
 
-def migrate( database_url : str, path : Path) -> None :
+def migrate(
+    database_url : str,
+    path         : Path, *,
+    schema       : str = "wa_agents",
+) -> None :
     """
     Execute a self-recording migration and attach its exact UTF-8 text in one transaction.
     The SQL file owns duplicate detection and filename insertion, including during bootstrap.
     Reject missing filename records and changes to SQL text already stored for that filename.
+    The schema selects the history table; the SQL file must record into that same table.
     """
     source = path.read_bytes().decode("utf-8")
     if not source.strip() :
@@ -275,7 +328,10 @@ def migrate( database_url : str, path : Path) -> None :
             load_sql_script( sql_text = SQL_EXECUTE_MIGRATION_SQL),
         )
         updated = conn.execute(
-            load_sql_script(sql_text = SQL_UPDATE_MIGRATION_SQL),
+            load_sql_script(
+                sql_text = SQL_UPDATE_MIGRATION_SQL,
+                schema   = schema,
+            ),
             { "source" : source, "filename" : path.name },
         )
         if updated.rowcount != 1 :

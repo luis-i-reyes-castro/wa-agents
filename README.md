@@ -106,7 +106,7 @@ python -m wa_agents.maintenance init-key-check
 python -m wa_agents.maintenance check-key
 ```
 Both commands prompt for the key without displaying it; neither accepts keys in command-line arguments or reads `ENCRYPTION_KEY` automatically.
-Initialization verifies every value in the three existing encrypted columns before storing `wa-agents:key-check:v1` encrypted with that key.
+Initialization verifies every value in the three existing encrypted columns before storing `key-check:if-you-can-read-this-then-your-key-is-correct"` encrypted with that key.
 On a database without encrypted data, initialization establishes the supplied key as its first key.
 An existing marker is validated and never overwritten by initialization.
 The check compares the decrypted marker exactly and exits with `0` for valid, `1` for failed validation or another error, and `2` for an uninitialized marker.
@@ -129,6 +129,9 @@ Any decryption or update failure rolls back the transaction.
 The command does not edit `.env`, deployment secrets, or WABA RSA key pairs.
 Table locks only block writers during the transaction; services must remain stopped until their keys are updated.
 If the connection is lost during commit, keep services stopped and use `check-key` with the old and new keys to determine the committed state before retrying.
+When another schema shares the key, its maintenance code must coordinate rotation in one transaction across all affected schemas.
+The Python `check_key()`, `initialize_key_check()`, and `rotate_key()` functions also accept a psycopg connection with an active transaction in place of a database URL.
+They use a savepoint without committing or closing that connection, allowing the caller to commit or roll back the combined operation.
 
 Each tracked SQL migration declares its literal filename, acquires the shared advisory lock, and checks `wa_agents.migrations` before changing the schema or data.
 If the filename is already recorded, the migration skips its body.
@@ -142,6 +145,7 @@ The optional Python runner executes the same SQL file and then attaches its cont
 python -m wa_agents.maintenance migrate path/to/migration.sql
 ```
 The runner only updates the existing row's `sql` column with the exact UTF-8 file text; it does not insert filenames or decide whether the migration body should run.
+Python callers can pass `schema="public"` or another ledger schema to `migrate()`; the default and the package CLI remain `wa_agents`.
 SQL execution and the contents update commit in the same transaction.
 It rejects files that do not record their actual filename and rejects changes when different SQL contents are already stored.
 When a file was previously executed through pure SQL, the runner skips its body through the SQL guard and fills the previously null contents without changing its ID or execution timestamp.

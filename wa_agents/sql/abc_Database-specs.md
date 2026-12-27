@@ -84,7 +84,7 @@ See the [maintenance instructions](../../README.md#database-maintenance) for set
 The primary key and check constraint permit at most one row; an empty table means the marker is uninitialized.
 Initialization first verifies every existing encrypted business token, WABA private key, and Flow launch token with the supplied key.
 On a database without encrypted values, it establishes that key for subsequent checks.
-The marker plaintext is exactly `wa-agents:key-check:v1`.
+The marker plaintext is exactly `key-check:if-you-can-read-this-then-your-key-is-correct`.
 An existing marker is never replaced by initialization.
 Rotation replaces its ciphertext atomically with the three application columns.
 The table has no foreign keys and belongs to dependency level zero.
