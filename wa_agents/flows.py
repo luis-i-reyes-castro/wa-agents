@@ -83,6 +83,9 @@ from .supabase import (
 )
 
 
+HTTP_432_INVALID_FLOW_TOKEN = 432
+
+
 # =========================================================================================
 # INTERNAL HANDLER MODELS
 
@@ -336,7 +339,10 @@ class WhatsAppFlowEndpoint :
         self.handler_classes = handler_classes
     
     @staticmethod
-    def _plain( body : str, status_code : int = 200) -> PlainTextResponse :
+    def _plain(
+        body        : str,
+        status_code : int = status.HTTP_200_OK,
+    ) -> PlainTextResponse :
         """
         Return a plain-text Flow endpoint response
         """
@@ -397,7 +403,7 @@ class WhatsAppFlowEndpoint :
                         exclude_none = True,
                     ),
                     exchange_status = "succeeded",
-                    http_status     = 200,
+                    http_status     = status.HTTP_200_OK,
                     latency_ms      = round(
                         ( time.perf_counter() - started) * 1000
                     ),
@@ -407,20 +413,28 @@ class WhatsAppFlowEndpoint :
             )
         
         if not request.flow_token :
-            return self._plain( "Missing flow token", 432)
+            return self._plain( "Missing flow token", HTTP_432_INVALID_FLOW_TOKEN)
         
         token_hash = flow_token_hash(request.flow_token)
         session    = await self.storage.get_flow_session(token_hash)
         if not session :
-            return self._plain( "Invalid flow token", 432)
+            return self._plain( "Invalid flow token", HTTP_432_INVALID_FLOW_TOKEN)
         if (
-            session["session_status"] in { "completed", "failed", "expired",
-                                           "superseded" } or
-            session["expires_at"] <= datetime.now(UTC)
+            (
+                session["session_status"] in {
+                    "completed",
+                    "expired",
+                    "failed",
+                    "superseded",
+                }
+            ) or (
+                session["expires_at"] <= datetime.now(UTC)
+            )
         ) :
             if session["expires_at"] <= datetime.now(UTC) :
                 await self.storage.update_flow_session( session["id"], "expired")
-            return self._plain( "Expired flow token", 432)
+            
+            return self._plain( "Expired flow token", HTTP_432_INVALID_FLOW_TOKEN)
         
         request_data = request.model_dump( mode = "json", exclude_none = True)
         request_hash = flow_token_hash(
@@ -447,7 +461,7 @@ class WhatsAppFlowEndpoint :
             request_data   = request_data,
         )
         if not exchange :
-            return self._plain( "Request already processing", 409)
+            return self._plain( "Request already processing", status.HTTP_409_CONFLICT)
         
         try :
             if request.is_client_error :
@@ -483,7 +497,7 @@ class WhatsAppFlowEndpoint :
                 exchange["id"],
                 response_data   = response_data,
                 exchange_status = "succeeded",
-                http_status     = 200,
+                http_status     = status.HTTP_200_OK,
                 latency_ms      = latency_ms,
             )
             await self.storage.update_flow_session(
@@ -510,7 +524,7 @@ class WhatsAppFlowEndpoint :
             exchange["id"],
             response_data   = None,
             exchange_status = "failed",
-            http_status     = 500,
+            http_status     = status.HTTP_500_INTERNAL_SERVER_ERROR,
             latency_ms      = latency_ms,
             error_code      = error_code,
             error_message   = error_name,
@@ -520,7 +534,10 @@ class WhatsAppFlowEndpoint :
             "failed",
             last_error = { "code" : error_code },
         )
-        return self._plain( "Flow handler failed", 500)
+        return self._plain(
+            "Flow handler failed",
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
 
 
 # =========================================================================================
