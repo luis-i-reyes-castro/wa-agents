@@ -15,7 +15,10 @@ from typing import (
     Type,
 )
 
-from .api_listener import WhatsAppAPIListener
+from .api_listener import (
+    MetaErrorCallback,
+    WhatsAppAPIListener,
+)
 from .api_worker import WhatsAppAPIWorker
 from .database_queue import AsyncWhatsAppDatabaseQueue
 from .io_functions import WhatsAppApp
@@ -44,6 +47,7 @@ class WhatsAppAPIServer (
             str,
             Type["AsyncWhatsAppCaseHandler"],
         ] | None = None,
+        on_meta_error      : MetaErrorCallback | None = None,
         poll_interval_busy : float | None = None,
         poll_interval_idle : float | None = None,
         queue              : AsyncWhatsAppDatabaseQueue | None = None,
@@ -60,6 +64,7 @@ class WhatsAppAPIServer (
             flow_endpoint_path : Independent route for synchronous Flow data exchange
             handler_cls        : Case handler class invoked by the worker
             handler_classes    : Case handler classes keyed by their `HANDLER_KEY`
+            on_meta_error      : Background callback for Meta delivery errors
             poll_interval_busy : Poll interval while the worker has pending jobs
             poll_interval_idle : Poll interval while the worker is idle
             queue              : Optional async WhatsApp database queue
@@ -72,6 +77,7 @@ class WhatsAppAPIServer (
         self._init_listener(
             apps              = apps,
             debug             = debug,
+            on_meta_error     = on_meta_error,
             queue             = queue,
             verify_signatures = verify_signatures,
         )

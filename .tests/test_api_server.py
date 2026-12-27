@@ -8,7 +8,12 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from unittest.mock import patch
+from unittest.mock import (
+    AsyncMock,
+    Mock,
+    call,
+    patch,
+)
 
 import wa_agents.api_listener as listener_module
 from pydantic import ValidationError
@@ -17,7 +22,10 @@ import pytest
 from wa_agents.api_listener import WhatsAppAPIListener
 from wa_agents.api_server import WhatsAppAPIServer
 from wa_agents.api_worker import WhatsAppAPIWorker
-from wa_agents.io_models import WhatsApp_IB_Payload
+from wa_agents.io_models import (
+    WhatsApp_IB_Payload,
+    WhatsApp_IB_StatusError,
+)
 
 
 TEST_APPS = (
@@ -143,6 +151,115 @@ def test_webhook_acknowledges_duplicate_payload() -> None :
         "stored"   : False,
         "enqueued" : False,
     }
+
+
+@pytest.fixture
+def payment_payload() :
+    
+    return {
+        "object" : "whatsapp_business_account",
+        "entry"  : [{
+            "id"      : "100",
+            "changes" : [{
+                "field" : "messages",
+                "value" : {
+                    "metadata" : {
+                        "display_phone_number" : "15555550100",
+                        "phone_number_id"      : "200",
+                    },
+                    "statuses" : [{
+                        "id"           : "wamid.first",
+                        "recipient_id" : "15555550101",
+                        "timestamp"    : "1798060000",
+                        "status"       : "failed",
+                        "errors"       : [{
+                            "code"       : 131042,
+                            "title"      : "Payment issue",
+                            "error_data" : { "details" : "Missing payment method" },
+                        }],
+                    }],
+                },
+            }],
+        }],
+    }
+
+
+def test_meta_error_callback_runs_once_per_message_and_code(payment_payload) :
+    
+    statuses = payment_payload["entry"][0]["changes"][0]["value"]["statuses"]
+    first    = statuses[0]
+    other    = { "code" : 999999, "title" : "New error", "href" : "https://example.com" }
+    statuses.extend([
+        first,
+        { **first, "id" : "wamid.delivered", "status" : "delivered" },
+        { **first, "id" : "wamid.empty", "errors" : None },
+        {
+            **first,
+            "id"     : "wamid.second",
+            "errors" : [ other, { "code" : 131042, "title" : "Payment issue" } ],
+        },
+    ])
+    WhatsApp_IB_Payload.model_validate(payment_payload)
+    callback = AsyncMock(side_effect = [ RuntimeError("Unavailable"), None, None ])
+    listener = WhatsAppAPIListener(
+        apps              = TEST_APPS,
+        queue             = StubQueue(result = { "stored" : True, "enqueued" : False }),
+        on_meta_error     = callback,
+        verify_signatures = False,
+    )
+    
+    response = asyncio.run(listener.webhook(StubRequest(payment_payload)))
+    assert response_data(response) == {
+        "status" : "ok", "stored" : True, "enqueued" : False,
+    }
+    callback.assert_not_called()
+    asyncio.run(response.background())
+    assert callback.await_args_list == [
+        call(
+            business_phone = "15555550100",
+            message_id     = "wamid.first",
+            error          = WhatsApp_IB_StatusError.model_validate(first["errors"][0]),
+        ),
+        call(
+            business_phone = "15555550100",
+            message_id     = "wamid.second",
+            error          = WhatsApp_IB_StatusError.model_validate(other),
+        ),
+        call(
+            business_phone = "15555550100",
+            message_id     = "wamid.second",
+            error          = WhatsApp_IB_StatusError( code = 131042, title = "Payment issue"),
+        ),
+    ]
+
+
+def test_combined_server_meta_error_requires_new_verified_payload(payment_payload) :
+    
+    callback = Mock()
+    queue    = StubQueue(result = { "stored" : True, "enqueued" : False })
+    server   = WhatsAppAPIServer(
+        apps          = TEST_APPS,
+        queue         = queue,
+        handler_cls   = StubHandler,
+        on_meta_error = callback,
+    )
+    client  = TestClient(server)
+    request = signed_request( payment_payload, TEST_APPS[0]["secret"])
+    kwargs  = { "content" : request.payload, "headers" : request.headers }
+    
+    assert client.post( "/second", **(kwargs)).status_code == 401
+    queue.error = RuntimeError("Persistence failed")
+    assert client.post( "/first", **(kwargs)).status_code == 500
+    queue.error = None
+    callback.assert_not_called()
+    
+    assert client.post( "/first", **(kwargs)).status_code == 200
+    queue.result["stored"] = False
+    assert client.post( "/first", **(kwargs)).status_code == 200
+    callback.assert_called_once()
+    error = callback.call_args.kwargs["error"]
+    assert error.code == 131042
+    assert error.error_data.details == "Missing payment method"
 
 
 def test_webhook_prints_unicode_payload_only_in_debug_mode(capsys) -> None :

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 
+from collections.abc import Awaitable
 from contextlib import asynccontextmanager
 from fastapi import (
     FastAPI,
@@ -20,9 +21,11 @@ from fastapi.responses import (
     PlainTextResponse,
 )
 from pydantic import ValidationError
+from starlette.background import BackgroundTask
 from typing import (
     Any,
     AsyncIterator,
+    Protocol,
 )
 
 from sofia_utils.io import write_to_json_string
@@ -36,6 +39,18 @@ from .io_functions import (
     WhatsAppApp,
     verify_payload_signature,
 )
+from .io_models import WhatsApp_IB_StatusError
+
+
+class MetaErrorCallback (Protocol) :
+    
+    def __call__(
+        self,
+        *,
+        business_phone : str,
+        message_id     : str,
+        error          : WhatsApp_IB_StatusError,
+    ) -> Awaitable[None] | None : ...
 
 
 class WhatsAppAPIListener (FastAPI) :
@@ -48,6 +63,7 @@ class WhatsAppAPIListener (FastAPI) :
         *,
         apps              : tuple[ WhatsAppApp, ...],
         debug             : bool = False,
+        on_meta_error     : MetaErrorCallback | None = None,
         queue             : AsyncWhatsAppDatabaseQueue | None = None,
         verify_signatures : bool = True,
         **kwargs          : Any,
@@ -57,6 +73,7 @@ class WhatsAppAPIListener (FastAPI) :
         Args:
             apps              : Ordered app definitions with explicit callback names
             debug             : Whether to emit debug output
+            on_meta_error     : Background callback for Meta delivery errors
             queue             : Optional async WhatsApp database queue
             verify_signatures : Whether to verify payload signatures
             kwargs            : Forwarded to FastAPI
@@ -64,6 +81,7 @@ class WhatsAppAPIListener (FastAPI) :
         self._init_listener(
             apps              = apps,
             debug             = debug,
+            on_meta_error     = on_meta_error,
             queue             = queue or AsyncWhatsAppDatabaseQueue(),
             verify_signatures = verify_signatures,
         )
@@ -80,6 +98,7 @@ class WhatsAppAPIListener (FastAPI) :
         *,
         apps              : tuple[ WhatsAppApp, ...],
         debug             : bool,
+        on_meta_error     : MetaErrorCallback | None,
         queue             : AsyncWhatsAppDatabaseQueue,
         verify_signatures : bool,
     ) -> None :
@@ -101,6 +120,7 @@ class WhatsAppAPIListener (FastAPI) :
             )
         
         self.debug             = debug
+        self.on_meta_error     = on_meta_error
         self.queue             = queue
         self.verify_signatures = verify_signatures
         
@@ -312,7 +332,63 @@ class WhatsAppAPIListener (FastAPI) :
             **enqueue_result,
         }
         
+        background = None
+        if (
+            ( self.on_meta_error is not None ) and
+            ( enqueue_result["stored"]       )
+        ) :
+            background = BackgroundTask( self._notify_meta_errors, data)
+        
         return JSONResponse(
             content     = response,
             status_code = status.HTTP_200_OK,
+            background  = background,
         )
+    
+    async def _notify_meta_errors( self, data : dict[ str, Any]) -> None :
+        """
+        Dispatch each failed message's distinct error codes after webhook processing.
+        """
+        
+        callback = self.on_meta_error
+        if callback is None :
+            return
+        
+        seen = set()
+        for item in data["entry"] :
+            for change in item["changes"] :
+                
+                if change["field"] != "messages" :
+                    continue
+                
+                value = change["value"]
+                for message in value.get( "statuses", ()) :
+                    
+                    if message["status"] != "failed" :
+                        continue
+                    
+                    for raw in message.get("errors") or () :
+                        
+                        error = WhatsApp_IB_StatusError.model_validate(raw)
+                        key   = ( message["id"], error.code)
+                        if key in seen :
+                            continue
+                        
+                        seen.add(key)
+                        
+                        try :
+                            task = BackgroundTask(
+                                callback,
+                                business_phone = value["metadata"]["display_phone_number"],
+                                message_id     = message["id"],
+                                error          = error,
+                            )
+                            await task()
+                        
+                        except Exception as ex :
+                            logging.error(
+                                f"In {here()}: Callback for Meta error {error.code} failed "
+                                f"({type(ex).__name__})"
+                            )
+        
+        return

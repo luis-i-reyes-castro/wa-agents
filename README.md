@@ -358,6 +358,38 @@ Call `validate_listener_routes()` after registering additional business routes s
 
 An example container recipe is available at [`docs/Dockerfile.fastapi`](docs/Dockerfile.fastapi).
 
+### Meta delivery error callback
+
+Both `WhatsAppAPIListener` and `WhatsAppAPIServer` accept an optional synchronous or asynchronous `on_meta_error` function.
+The listener passes the business display number, message ID, and a `WhatsApp_IB_StatusError` as keyword arguments.
+The application chooses which codes to act on.
+```python
+from wa_agents.io_models import WhatsApp_IB_StatusError
+
+
+def report_error(
+    *,
+    business_phone : str,
+    message_id     : str,
+    error          : WhatsApp_IB_StatusError,
+) -> None :
+    
+    print(f"Meta delivery error {error.code} ({error.title})")
+
+
+listener = WhatsAppAPIListener(
+    apps          = apps,
+    on_meta_error = report_error,
+)
+```
+
+After acknowledging a newly stored webhook, the listener calls the function for each distinct message ID and error code in failed delivery statuses.
+The error includes `code`, `title`, and any supplied `message`, `error_data.details`, and `href`.
+New numeric codes require no listener changes.
+Identical webhook retries are skipped.
+A callback failure is logged and does not prevent later calls in the batch.
+Callbacks run in the listener process with no persistent retry queue.
+
 ## Recovery and health
 
 Webhook auditing is durable even when validation fails.
