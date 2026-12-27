@@ -143,8 +143,21 @@ def _run_key_request(
                 )
             counts = maintenance.rotate_key( database_url, key, new_key)
             result = {
-                "success" : True,
-                "counts"  : counts,
+                "success"    : True,
+                "counts"     : counts,
+                "message"    : "Key rotation succeeded. Deployment secrets are unchanged.",
+                "next_steps" : [
+                    "Before shutdown, confirm GET /admin/check-key returns "
+                    "valid=false and new_key_valid=true. Otherwise, stop and investigate.",
+                    "Stop the worker's maintenance container or service.",
+                    "In your secrets manager, retain the old key for backups and copy "
+                    "the value of NEW_ENCRYPTION_KEY into ENCRYPTION_KEY.",
+                    "Set NEW_ENCRYPTION_KEY to an empty string or unset it.",
+                    "Recreate the normal worker and restart other users of the key "
+                    "with the updated secret.",
+                    "Confirm GET /admin/check-key returns valid=true and the worker "
+                    "resumes processing messages.",
+                ],
             }
     
     except ( ValueError, ExternalRoutineInvocationException ) :

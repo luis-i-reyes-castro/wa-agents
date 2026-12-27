@@ -46,9 +46,12 @@ If other schemas or application fields share it, use the application's coordinat
    Initialize if needed, then verify `valid:true` and `new_key_valid:false`.
 4. Send `POST /admin/rotate-key` once.
    HTTP 200 returns `success:true` and `counts` by table after [the existing rotator](../wa_agents/maintenance.py) commits all three encrypted columns and the marker together.
+   The response also includes a confirmation `message` and an ordered `next_steps` list for the operator.
    The operation leaves deployment secrets and WABA RSA keys unchanged.
 5. Confirm `valid:false` and `new_key_valid:true` on the temporary instance.
-   Update the shared `ENCRYPTION_KEY`, remove the temporary instance, restart all users of the key and verify `valid:true` on the normal worker.
+   Stop that instance, retain the old key for backups and copy the value of `NEW_ENCRYPTION_KEY` into `ENCRYPTION_KEY` in your secrets manager.
+   Clear or unset `NEW_ENCRYPTION_KEY` and restart the normal worker and all other key users with the updated secret.
+   Verify `valid:true` on the normal worker and confirm queue processing resumes.
 
 If a response is lost, keep normal services stopped and check both keys on the same maintenance instance before retrying.
 Wait for any pending request to finish.

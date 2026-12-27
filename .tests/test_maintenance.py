@@ -12,6 +12,7 @@ from contextlib import (
     redirect_stderr,
     redirect_stdout,
 )
+from fastapi import status
 from fastapi.testclient import TestClient
 from io import StringIO
 from pathlib import Path
@@ -210,15 +211,24 @@ END $tracked$;
                 "wa_agents.encrypt_text('launch-token', 'old-key')"
             )
             response = client.post("/admin/rotate-key")
-            self.assertEqual( response.status_code, 200)
+            self.assertEqual( response.status_code, status.HTTP_200_OK)
             self.assertEqual( response.headers["cache-control"], "no-store")
-            self.assertEqual( response.json(), {
-                "success" : True,
-                "counts"  : {
-                    table : 1 for table, _ in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN )
-                },
+            result = response.json()
+            self.assertTrue(result["success"])
+            self.assertEqual( result["counts"], {
+                table : 1 for table, _ in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN )
             })
-            self.assertEqual( client.post("/admin/rotate-key").status_code, 409)
+            self.assertIn( "Key rotation succeeded", result["message"])
+            steps = result["next_steps"]
+            self.assertIn( "new_key_valid=true", steps[0])
+            self.assertIn( "NEW_ENCRYPTION_KEY into ENCRYPTION_KEY", steps[2])
+            self.assertIn( "empty string", steps[3])
+            self.assertIn( "valid=true", steps[-1])
+            self.assertNotIn( "old-key", response.text)
+            self.assertNotIn( "new-key", response.text)
+            retry = client.post("/admin/rotate-key")
+            self.assertEqual( retry.status_code, status.HTTP_409_CONFLICT)
+            self.assertNotIn( "next_steps", retry.json())
             self.assertEqual( client.get("/admin/check-key").json(), {
                 "initialized" : True, "valid" : False, "new_key_valid" : True,
             })
