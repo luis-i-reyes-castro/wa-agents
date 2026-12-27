@@ -262,6 +262,7 @@ class FlowAdminExecutionTests (unittest.IsolatedAsyncioTestCase) :
                         "postgresql://worker",
                     )
                     self.assertNotIn( "ADMIN_TOKEN", kwargs["env"])
+                    self.assertNotIn( "NEW_ENCRYPTION_KEY", kwargs["env"])
                     if operation == "create-draft" :
                         self.assertEqual(
                             ( directory / "test.json" ).read_bytes(), content.encode(),
@@ -284,7 +285,10 @@ class FlowAdminExecutionTests (unittest.IsolatedAsyncioTestCase) :
                         ),
                     )
 
-                with patch( "asyncio.create_subprocess_exec", side_effect = launch) :
+                with (
+                    patch.dict( os.environ, { "NEW_ENCRYPTION_KEY" : "replacement" }),
+                    patch( "asyncio.create_subprocess_exec", side_effect = launch),
+                ) :
                     result = await run_flow_command(
                         FlowAdminCommand(**options), "postgresql://worker",
                     )

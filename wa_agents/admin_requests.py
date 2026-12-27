@@ -1,10 +1,21 @@
 """
-Transactional execution of the packaged contact-maintenance scripts.
+Contact and encryption key maintenance for authenticated administrators.
 """
 
-from fastapi import HTTPException
+import os
+
+from collections.abc import Callable
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Request,
+    status,
+)
+from fastapi.responses import JSONResponse
 from pathlib import Path
 from psycopg import Error as PsycopgError
+from psycopg.errors import ExternalRoutineInvocationException
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -17,6 +28,7 @@ from sofia_utils.printing import get_qualname as here
 from sofia_utils.psycopg import load_sql_script
 from sofia_utils.pydantic import NO_WS_str
 
+from . import maintenance
 from .supabase import async_pooled_connection
 
 
@@ -25,6 +37,145 @@ MAINTENANCE_SCRIPTS = {
     "reset_phone_number"            : "reset_phone_number.sql",
     "close_cases_and_flow_sessions" : "close_cases_and_flow_sessions.sql",
 }
+
+
+async def _require_empty_request( request : Request) -> None :
+    """
+    Reject client-supplied parameters without parsing or echoing secret material.
+    """
+    if (
+        ( request.query_params ) or
+        ( await request.body() )
+    ) :
+        raise HTTPException(
+            status_code = status.HTTP_400_BAD_REQUEST,
+            detail      = f"In {here()}: Key operations take no query or body",
+        )
+
+
+def register_key_admin_routes(
+    app                 : FastAPI,
+    *,
+    database_url        : str,
+    require_admin_token : Callable[..., None],
+    allow_rotation      : bool,
+) -> None :
+    """
+    Register directly so the combined server can check for webhook path collisions.
+    Only the standalone maintenance app may use the replacement secret.
+    FastAPI runs these synchronous database operations in its thread pool.
+    """
+    dependencies = [
+        Depends(require_admin_token),
+        Depends(_require_empty_request),
+    ]
+    
+    @app.get( "/admin/check-key", dependencies = dependencies)
+    def check_key() -> JSONResponse :
+        
+        return _run_key_request( database_url, "check", use_new_key = allow_rotation)
+    
+    @app.post( "/admin/init-key-check", dependencies = dependencies)
+    def init_key_check() -> JSONResponse :
+        
+        return _run_key_request( database_url, "initialize")
+    
+    if allow_rotation :
+        
+        @app.post( "/admin/rotate-key", dependencies = dependencies)
+        def rotate_key() -> JSONResponse :
+            
+            return _run_key_request( database_url, "rotate", use_new_key = True)
+    
+    return
+
+
+def _run_key_request(
+    database_url : str,
+    operation    : Literal[ "check", "initialize", "rotate"],
+    *,
+    use_new_key  : bool = False,
+) -> JSONResponse :
+    """
+    Use only injected secrets and return no driver diagnostics or key material.
+    Serialize marker reads with rotation so an interrupted request can be reconciled.
+    """
+    key     = os.getenv( "ENCRYPTION_KEY", "")
+    new_key = os.getenv( "NEW_ENCRYPTION_KEY", "") if use_new_key else ""
+    if not key.strip() :
+        raise HTTPException(
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail      = f"In {here()}: ENCRYPTION_KEY is missing or blank",
+        )
+    
+    try :
+        if operation == "check" :
+            with maintenance._maintenance_connection(database_url) as conn :
+                conn.execute(
+                    load_sql_script( sql_text = maintenance.SQL_LOCK_MAINTENANCE),
+                    { "lock_id" : maintenance.MAINTENANCE_LOCK },
+                )
+                valid  = maintenance.check_key( conn, key)
+                result = {
+                    "initialized" : valid is not None,
+                    "valid"       : valid,
+                }
+                if new_key.strip() :
+                    result["new_key_valid"] = maintenance.check_key( conn, new_key)
+        
+        elif operation == "initialize" :
+            created = maintenance.initialize_key_check( database_url, key)
+            result  = {
+                "success" : True,
+                "created" : created,
+            }
+        
+        else :
+            if not new_key.strip() :
+                raise HTTPException(
+                    status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail      = f"In {here()}: NEW_ENCRYPTION_KEY is missing or blank",
+                )
+            if key == new_key :
+                raise HTTPException(
+                    status_code = status.HTTP_409_CONFLICT,
+                    detail      = f"In {here()}: The two keys must differ",
+                )
+            counts = maintenance.rotate_key( database_url, key, new_key)
+            result = {
+                "success" : True,
+                "counts"  : counts,
+            }
+    
+    except ( ValueError, ExternalRoutineInvocationException ) :
+        raise HTTPException(
+            status_code = status.HTTP_409_CONFLICT,
+            detail      = f"In {here()}: Check the marker, current key and ciphertext",
+        ) from None
+    
+    except PsycopgError as exc :
+        
+        if exc.sqlstate in { "55P03", "40P01" } :
+            status_code = status.HTTP_409_CONFLICT
+            detail = "Database maintenance is busy"
+        
+        elif exc.sqlstate == "57014" :
+            status_code = status.HTTP_504_GATEWAY_TIMEOUT
+            detail = "Key maintenance timed out"
+        
+        else :
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+            detail = "Database operation failed"
+        
+        raise HTTPException(
+            status_code = status_code,
+            detail      = f"In {here()}: {detail}",
+        ) from None
+    
+    return JSONResponse(
+        content = result,
+        headers = { "Cache-Control" : "no-store" },
+    )
 
 
 class ContactMaintenanceRequest (BaseModel) :
@@ -129,16 +280,16 @@ async def run_admin_request(
     
     except PsycopgError as ex :
         if ex.sqlstate == "P0001" :
-            status_code = 409
+            status_code = status.HTTP_409_CONFLICT
             detail = ex.diag.message_primary
         elif ex.sqlstate in { "55P03", "40P01" } :
-            status_code = 409
+            status_code = status.HTTP_409_CONFLICT
             detail = "Maintenance scope is busy; retry when processing is idle"
         elif ex.sqlstate == "57014" :
-            status_code = 504
+            status_code = status.HTTP_504_GATEWAY_TIMEOUT
             detail = "Maintenance timed out; the transaction was rolled back"
         else :
-            status_code = 503
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE
             detail = f"Database maintenance failed ({type(ex).__name__})"
         raise HTTPException(
             status_code = status_code,

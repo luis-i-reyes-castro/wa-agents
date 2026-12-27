@@ -154,11 +154,9 @@ def _maintenance_connection(
             yield database_url
     
     else :
-        with connect(
-            conninfo        = database_url,
-            connect_timeout = 10,
-            options         = CONNECTION_OPTIONS,
-        ) as conn :
+        # Preserve connection options such as the role selected by the database URL.
+        with connect( database_url, connect_timeout = 10) as conn :
+            conn.execute(load_sql_script( sql_text = SQL_SET_MAINTENANCE_OPTIONS))
             yield conn
 
 

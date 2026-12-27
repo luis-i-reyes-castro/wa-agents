@@ -65,6 +65,8 @@ This rule concerns new business-data encryption; preserve existing protections, 
    Do not use `%s` placeholders with separate arguments, such as `logger.exception("In %s: Reception catalog lookup failed", here())`.
 8. Avoid compatibility layers when the user explicitly authorizes a clean schema or public-API break.
    Otherwise identify consumer impact before changing behavior.
+9. Import `status` from `fastapi` and use named HTTP status codes such as `status.HTTP_409_CONFLICT` in API handlers.
+   Use a named local constant for protocol-specific codes absent from FastAPI.
 
 ## Track Live Migrations
 

@@ -135,7 +135,8 @@ async def run_flow_command(
 
     environment = os.environ.copy()
     environment["SUPABASE_DB_CONNECTION_URL_IPv4"] = database_url
-    environment.pop( "ADMIN_TOKEN", None)
+    environment.pop( "ADMIN_TOKEN",        None)
+    environment.pop( "NEW_ENCRYPTION_KEY", None)
 
     # Calling main directly skips the CLI's dotenv discovery. A subprocess isolates
     # argparse, SystemExit, and stdout/stderr from concurrent worker requests.

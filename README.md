@@ -106,13 +106,15 @@ python -m wa_agents.maintenance init-key-check
 python -m wa_agents.maintenance check-key
 ```
 Both commands prompt for the key without displaying it; neither accepts keys in command-line arguments or reads `ENCRYPTION_KEY` automatically.
-Initialization verifies every value in the three existing encrypted columns before storing `key-check:if-you-can-read-this-then-your-key-is-correct"` encrypted with that key.
+Initialization verifies every value in the three existing encrypted columns before storing `key-check:if-you-can-read-this-then-your-key-is-correct` encrypted with that key.
 On a database without encrypted data, initialization establishes the supplied key as its first key.
 An existing marker is validated and never overwritten by initialization.
 The check compares the decrypted marker exactly and exits with `0` for valid, `1` for failed validation or another error, and `2` for an uninitialized marker.
 A validation failure can mean an incorrect key or damaged ciphertext; database access errors are reported separately.
 The check validates the marker, not every application row.
 The maintenance tables must exist before either command runs.
+Deployments with restricted database access can [initialize, check and rotate the database key over the admin API](docs/admin_requests.md#initialize-and-check-the-database-key).
+Rotation requires the dedicated maintenance entrypoint and a temporary `NEW_ENCRYPTION_KEY` injected alongside the current key.
 
 To rotate the database secret:
 
@@ -199,7 +201,7 @@ Uploads omit ACL headers so AWS Bucket owner enforced buckets work; control priv
 | `ENCRYPTION_KEY`  | Listener | Required when that process also reads or writes those encrypted credentials. Flow completion JSON does not use it. |
 
 A standalone listener processing ordinary messages does not need `WA_TOKEN`, S3 credentials, or an LLM key.
-Pass `enable_admin = True` to `WhatsAppAPIWorker` or `WhatsAppAPIServer` and set `ADMIN_TOKEN` to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance endpoints](docs/admin_requests.md).
+Pass `enable_admin = True` to `WhatsAppAPIWorker` or `WhatsAppAPIServer` and set `ADMIN_TOKEN` to enable authenticated Flow administration at `POST /admin/flows` and the [contact maintenance and key verification endpoints](docs/admin_requests.md).
 The constructor flag defaults to `False`: no admin routes are registered and no admin token is needed.
 When opted in, a missing or blank token makes the admin routes return HTTP 503.
 See [Flow administration API](docs/flow_admin.md) for requests, authentication, and CLI output handling.

@@ -8,7 +8,10 @@ import os
 import psycopg
 import unittest
 
-from fastapi import HTTPException
+from fastapi import (
+    HTTPException,
+    status,
+)
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from psycopg import sql
@@ -32,17 +35,22 @@ from wa_agents.admin_preflight import (
 )
 from wa_agents.admin_requests import MAINTENANCE_SCRIPTS
 from wa_agents.api_server import WhatsAppAPIServer
-from wa_agents.api_worker import WhatsAppAPIWorker
+from wa_agents.api_worker import (
+    WhatsAppAPIWorker,
+    create_key_maintenance_app,
+)
 from wa_agents.flow_admin import FlowAdminOperation
 
 
 DATABASE_URL = None
 ADMIN_GETS = (
     "/admin/health", "/admin/db/health",
+    "/admin/check-key",
     "/admin/flows/preflight?operation=publish",
     "/admin/maintenance/preflight?operation=reset-contact",
 )
 ADMIN_POSTS = (
+    "/admin/init-key-check", "/admin/rotate-key",
     "/admin/flows", "/admin/reset-contact", "/admin/reset-phone-number",
     "/admin/close-cases-and-flow-sessions",
 )
@@ -393,6 +401,32 @@ class PrivilegeDatabaseTests (unittest.IsolatedAsyncioTestCase) :
             DATABASE_URL, options = f"-c role={self.role}",
         ))
         self.assertEqual( json.loads(response.body)["role"], self.role)
+
+    def test_key_operations_honor_the_restricted_preflight_role(self) -> None :
+        
+        environment = {
+            "SUPABASE_DB_CONNECTION_URL_IPv4" : make_conninfo(
+                DATABASE_URL, options = f"-c role={self.role}",
+            ),
+            "ADMIN_TOKEN"        : "admin",
+            "ENCRYPTION_KEY"     : "current",
+            "NEW_ENCRYPTION_KEY" : "replacement",
+        }
+        with patch.dict( os.environ, environment), TestClient(
+            create_key_maintenance_app(),
+            headers = { "Authorization" : "Bearer admin" },
+        ) as client :
+            self.assertEqual( client.get("/admin/db/health").json()["role"], self.role)
+            for method, path in (
+                ( "GET",  "/admin/check-key" ),
+                ( "POST", "/admin/init-key-check" ),
+                ( "POST", "/admin/rotate-key" ),
+            ) :
+                with self.subTest(path = path) :
+                    response = client.request( method, path)
+                    self.assertEqual(
+                        response.status_code, status.HTTP_503_SERVICE_UNAVAILABLE,
+                    )
 
     async def test_missing_object_is_reported_without_aborting_other_checks(self) -> None :
         

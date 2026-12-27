@@ -4,6 +4,7 @@ The tests clear package tables; never supply a deployment database URL.
 """
 
 import argparse
+import os
 import unittest
 
 from concurrent.futures import ThreadPoolExecutor
@@ -11,6 +12,7 @@ from contextlib import (
     redirect_stderr,
     redirect_stdout,
 )
+from fastapi.testclient import TestClient
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +25,7 @@ from psycopg import (
 )
 from psycopg.conninfo import make_conninfo
 
+from wa_agents.api_worker import create_key_maintenance_app
 from wa_agents.maintenance import (
     ENCRYPTED_COLUMNS,
     KEY_CHECK_COLUMN,
@@ -168,6 +171,58 @@ END $tracked$;
         with self.assertRaises(DatabaseError) :
             initialize_key_check( DATABASE_URL, "old-key")
         self.assertIsNone(check_key( DATABASE_URL, "old-key"))
+
+    def test_admin_key_lifecycle_and_rollback(self) -> None :
+        
+        self.seed_ciphertext()
+        environment = {
+            "SUPABASE_DB_CONNECTION_URL_IPv4" : DATABASE_URL,
+            "ADMIN_TOKEN"                     : "admin",
+            "ENCRYPTION_KEY"                  : "old-key",
+            "NEW_ENCRYPTION_KEY"              : "new-key",
+        }
+        with patch.dict( os.environ, environment), TestClient(
+            create_key_maintenance_app(),
+            headers = { "Authorization" : "Bearer admin" },
+        ) as client :
+            self.assertEqual( client.get("/healthz").json(), { "healthy" : True })
+            self.assertTrue(client.get("/admin/db/health").json()["connected"])
+            self.assertEqual( client.get("/admin/check-key").json(), {
+                "initialized" : False, "valid" : None, "new_key_valid" : None,
+            })
+            self.assertEqual( client.post("/admin/rotate-key").status_code, 409)
+            with patch.dict( os.environ, { "ENCRYPTION_KEY" : "wrong" }) :
+                self.assertEqual( client.post("/admin/init-key-check").status_code, 409)
+            for created in ( True, False ) :
+                self.assertEqual( client.post("/admin/init-key-check").json(), {
+                    "success" : True, "created" : created,
+                })
+            
+            self.db.execute(
+                "UPDATE wa_agents.api_flow_sessions SET flow_token_encrypted = 'broken'"
+            )
+            self.assertEqual( client.post("/admin/rotate-key").status_code, 409)
+            self.assertEqual( client.get("/admin/check-key").json(), {
+                "initialized" : True, "valid" : True, "new_key_valid" : False,
+            })
+            self.db.execute(
+                "UPDATE wa_agents.api_flow_sessions SET flow_token_encrypted = "
+                "wa_agents.encrypt_text('launch-token', 'old-key')"
+            )
+            response = client.post("/admin/rotate-key")
+            self.assertEqual( response.status_code, 200)
+            self.assertEqual( response.headers["cache-control"], "no-store")
+            self.assertEqual( response.json(), {
+                "success" : True,
+                "counts"  : {
+                    table : 1 for table, _ in ( *(ENCRYPTED_COLUMNS), KEY_CHECK_COLUMN )
+                },
+            })
+            self.assertEqual( client.post("/admin/rotate-key").status_code, 409)
+            self.assertEqual( client.get("/admin/check-key").json(), {
+                "initialized" : True, "valid" : False, "new_key_valid" : True,
+            })
+            self.assertTrue(check_key( DATABASE_URL, "new-key"))
 
     def test_rotation_preserves_values(self) -> None :
         

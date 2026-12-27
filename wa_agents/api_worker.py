@@ -64,6 +64,7 @@ from .admin_requests import (
     CloseCasesRequest,
     ContactMaintenanceRequest,
     PhoneResetRequest,
+    register_key_admin_routes,
     run_admin_request,
 )
 from .case_handler_base import (
@@ -90,6 +91,7 @@ from .io_models import (
 from .supabase import (
     SyncSupabaseStorage,
     async_pooled_connection,
+    get_database_url,
     sync_pooled_conection,
     WhatsAppDatabaseRecord_Business,
     WhatsAppDatabaseRecord_Contact,
@@ -523,6 +525,12 @@ class WhatsAppAPIWorker (FastAPI) :
             methods  = ["POST"],
         )
         if enable_admin :
+            register_key_admin_routes(
+                app                 = self,
+                database_url        = self.queue.storage.database_url,
+                require_admin_token = self.require_admin_token,
+                allow_rotation      = False,
+            )
             for method, path, endpoint in (
                 (
                     "GET", "/admin/health",
@@ -585,8 +593,8 @@ class WhatsAppAPIWorker (FastAPI) :
         
         return
     
+    @staticmethod
     def require_admin_token(
-        self,
         credentials : HTTPAuthorizationCredentials | None = Depends(
             HTTPBearer( auto_error = False),
         ),
@@ -1176,3 +1184,58 @@ class WhatsAppAPIWorker (FastAPI) :
                 self._job_td.mark_as_done(job)
         
         return processed_jobs
+
+
+def create_key_maintenance_app() -> FastAPI :
+    """
+    Serve only health checks and key maintenance using the worker image.
+    This entrypoint never starts a queue, listener, Flow endpoint or provisioning CLI.
+    """
+    database_url = get_database_url()
+    admin_deps   = [ Depends(WhatsAppAPIWorker.require_admin_token) ]
+    
+    app = FastAPI(
+        title       = "wa-agents key maintenance",
+        docs_url    = None,
+        redoc_url   = None,
+        openapi_url = None,
+    )
+    register_key_admin_routes(
+        app                 = app,
+        database_url        = database_url,
+        require_admin_token = WhatsAppAPIWorker.require_admin_token,
+        allow_rotation      = True,
+    )
+    
+    @app.get("/healthz")
+    async def healthz() -> JSONResponse :
+        try :
+            await asyncio.wait_for(
+                run_admin_preflight(database_url),
+                timeout = 3,
+            )
+        except ( HTTPException, TimeoutError ) :
+            return JSONResponse(
+                content     = { "healthy" : False },
+                status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        
+        return JSONResponse({ "healthy" : True })
+    
+    @app.get( "/admin/health", dependencies = admin_deps)
+    async def admin_health() -> JSONResponse :
+        
+        return JSONResponse(
+            content = {
+                "authenticated" : True,
+                "service"       : app.title,
+            },
+            headers = { "Cache-Control" : "no-store" },
+        )
+    
+    @app.get( "/admin/db/health", dependencies = admin_deps)
+    async def admin_db_health() -> JSONResponse :
+        
+        return await run_admin_preflight(database_url)
+    
+    return app

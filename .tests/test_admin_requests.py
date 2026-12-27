@@ -7,7 +7,10 @@ import os
 import psycopg
 import unittest
 
-from fastapi import HTTPException
+from fastapi import (
+    HTTPException,
+    status,
+)
 from fastapi.testclient import TestClient
 from pathlib import Path
 from psycopg import sql
@@ -30,7 +33,10 @@ from wa_agents.admin_requests import (
     run_admin_request,
 )
 from wa_agents.api_server import WhatsAppAPIServer
-from wa_agents.api_worker import WhatsAppAPIWorker
+from wa_agents.api_worker import (
+    WhatsAppAPIWorker,
+    create_key_maintenance_app,
+)
 from wa_agents.supabase import async_pooled_connection
 
 
@@ -50,6 +56,117 @@ ROUTES = {
 
 class Handler :
     HANDLER_KEY = "maintenance-test"
+
+
+class KeyRouteTests (unittest.TestCase) :
+    
+    def setUp(self) -> None :
+        
+        environment = patch.dict( os.environ, {
+            "SUPABASE_DB_CONNECTION_URL_IPv4" : "postgresql://maintenance",
+            "ADMIN_TOKEN"                     : "test-admin",
+            "ENCRYPTION_KEY"                  : "secret-current",
+            "NEW_ENCRYPTION_KEY"              : "secret-next",
+        })
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.headers = { "Authorization" : "Bearer test-admin" }
+        self.client = TestClient(create_key_maintenance_app())
+    
+    def test_maintenance_surface_and_authentication(self) -> None :
+        
+        routes = (
+            ( "GET",  "/admin/health" ),
+            ( "GET",  "/admin/db/health" ),
+            ( "GET",  "/admin/check-key" ),
+            ( "POST", "/admin/init-key-check" ),
+            ( "POST", "/admin/rotate-key" ),
+        )
+        with self.client as client :
+            self.assertEqual(
+                { route.path for route in client.app.routes },
+                { path for _, path in routes } | { "/healthz" },
+            )
+            for method, path in routes :
+                self.assertEqual( client.request( method, path).status_code, 401)
+                with patch.dict( os.environ, { "ADMIN_TOKEN" : " " }) :
+                    self.assertEqual( client.request( method, path).status_code, 503)
+            self.assertEqual( client.post("/flows/123").status_code, 404)
+    
+    def test_key_routes_reject_client_inputs_without_echoing_them(self) -> None :
+        
+        with patch("wa_agents.admin_requests._run_key_request") as runner :
+            for method, path in (
+                ( "GET",  "/admin/check-key" ),
+                ( "POST", "/admin/init-key-check" ),
+                ( "POST", "/admin/rotate-key" ),
+            ) :
+                for inputs in (
+                    { "json" : { "key" : "client-secret" } },
+                    { "params" : { "key" : "client-secret" } },
+                    { "content" : b"client-secret" },
+                ) :
+                    response = self.client.request(
+                        method  = method,
+                        url     = path,
+                        headers = self.headers,
+                        **inputs,
+                    )
+                    self.assertEqual( response.status_code, status.HTTP_400_BAD_REQUEST)
+                    self.assertNotIn( "client-secret", response.text)
+            runner.assert_not_called()
+    
+    def test_normal_apps_cannot_rotate_even_with_replacement_configured(self) -> None :
+        
+        queue = SimpleNamespace(
+            storage = SimpleNamespace(database_url = "postgresql://worker"),
+        )
+        for App in ( WhatsAppAPIWorker, WhatsAppAPIServer ) :
+            options = {}
+            if App is WhatsAppAPIServer :
+                options["apps"] = ( { "app" : "test", "id" : "123", "secret" : "s" }, )
+            client = TestClient(App(
+                enable_admin = True,
+                handler_cls  = Handler,
+                queue        = queue,
+                **options,
+            ))
+            self.assertEqual( client.get("/admin/check-key").status_code, 401)
+            self.assertEqual( client.post("/admin/init-key-check").status_code, 401)
+            response = client.post( "/admin/rotate-key", headers = self.headers)
+            self.assertEqual( response.status_code, 404)
+            with patch("wa_agents.maintenance.initialize_key_check") as initialize :
+                initialize.return_value = False
+                response = client.post( "/admin/init-key-check", headers = self.headers)
+                self.assertEqual( response.json(), { "success" : True, "created" : False })
+                initialize.assert_called_once_with( "postgresql://worker", "secret-current")
+    
+    def test_rotation_configuration_and_redacted_errors(self) -> None :
+        
+        with patch("wa_agents.maintenance.rotate_key") as rotate :
+            for name, value, code in (
+                ( "ENCRYPTION_KEY", " ", 503 ),
+                ( "NEW_ENCRYPTION_KEY", "", 503 ),
+                ( "NEW_ENCRYPTION_KEY", "secret-current", 409 ),
+            ) :
+                with patch.dict( os.environ, { name : value }) :
+                    response = self.client.post(
+                        "/admin/rotate-key", headers = self.headers,
+                    )
+                    self.assertEqual( response.status_code, code)
+            rotate.assert_not_called()
+            
+            for error, code in (
+                ( psycopg.errors.LockNotAvailable, 409 ),
+                ( psycopg.errors.QueryCanceled, 504 ),
+                ( psycopg.errors.InsufficientPrivilege, 503 ),
+                ( ValueError, 409 ),
+            ) :
+                rotate.side_effect = error("secret-current secret-next database-url")
+                response = self.client.post( "/admin/rotate-key", headers = self.headers)
+                self.assertEqual( response.status_code, code)
+                self.assertNotIn( "secret-", response.text)
+                self.assertNotIn( "database-url", response.text)
 
 
 class MaintenanceRouteTests (unittest.TestCase) :

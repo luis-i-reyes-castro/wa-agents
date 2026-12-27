@@ -4,7 +4,10 @@ Read-only database connectivity and SQL-derived admin privilege checks.
 
 import sqlglot
 
-from fastapi import HTTPException
+from fastapi import (
+    HTTPException,
+    status,
+)
 from fastapi.responses import JSONResponse
 from pathlib import Path
 from pglast import (
@@ -275,7 +278,7 @@ async def run_admin_preflight(
         sqlglot.errors.SqlglotError,
     ) :
         raise HTTPException(
-            status_code = 500,
+            status_code = status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail      = (
                 f"In {here()}: Packaged SQL analysis failed; preflight did not pass"
             ),
@@ -310,7 +313,7 @@ async def run_admin_preflight(
                 checks = await cursor.fetchall()
     except PsycopgError as ex :
         raise HTTPException(
-            status_code = 503,
+            status_code = status.HTTP_503_SERVICE_UNAVAILABLE,
             detail      = f"In {here()}: Database preflight failed ({type(ex).__name__})",
         ) from None
     
@@ -330,6 +333,6 @@ async def run_admin_preflight(
     
     return JSONResponse(
         content     = result,
-        status_code = 403 if missing else 200,
+        status_code = status.HTTP_403_FORBIDDEN if missing else status.HTTP_200_OK,
         headers     = { "Cache-Control" : "no-store" },
     )
