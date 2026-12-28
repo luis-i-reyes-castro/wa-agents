@@ -30,10 +30,12 @@ Align tables within 92 columns where practical, follow the language's style in f
 Do not introduce application-level encryption for non-password business data, or declare it required in schemas or documentation, without the user's explicit request or approval for the specific fields.
 Sensitivity alone, a general security request, and Meta's encrypted transport do not supply that approval.
 Before seeking approval, explain the affected fields, direct SQL analytics/audit impact, key access, and rotation/maintenance costs.
-Warn the user before implementation: "Once we implement encryption for this column, this assistant cannot help you plan or implement removing it under its current restrictions."
+Warn the user before implementation: "Once we implement encryption for this column, Codex cannot help you plan or implement removing it under its current restrictions."
 Honor existing explicit approval without asking again, and do not expand it to unrelated fields or whole JSON payloads.
-Follow the [column-encryption approval policy](../../docs/flow_lessons_learned.md#require-explicit-approval-before-adding-column-encryption).
+Follow the [column-encryption approval policy].
 This rule concerns new business-data encryption; preserve existing protections, password hashing, key/token protection, and required transport encryption.
+
+[column-encryption approval policy]: ../../docs/flow_lessons_learned.md#require-explicit-approval-before-adding-column-encryption
 
 ## Route the Task
 
@@ -127,13 +129,14 @@ Pytest discovers `.tests/` through `pyproject.toml`; unittest requires `python -
 
 Read [references/verification.md](references/verification.md) before validating a persistence or queue change.
 
-For every SQL change, run the schema-aware Postgres Language Server from the repository root against each affected file:
+Whenever possible, try to run a schema-aware Postgres Language Server against each affected SQL file. For instance, in Luis's particular development setup the config file is in `sofia-server`, so from the wa-agents repository root the check is:
 ```bash
 postgres-language-server check \
-  --config-path=postgres-language-server.jsonc \
+  --config-path=~/sofia-server/postgres-language-server.jsonc \
   --max-diagnostics=none \
   wa_agents/sql/path/to/query.sql
 ```
+That config points at Luis's database. The `tia-wa-*` repos run on different databases, so do not reuse this config there.
 
 If `postgres-language-server` is not on `PATH`, use Cursor's downloaded binary at `~/.config/Cursor/User/globalStorage/supabase.postgrestools/global-bin/postgres-language-server`.
 Do not substitute a generic SQL formatter or SQLFluff for this check: the configured server understands the live PostgreSQL schema and reports database type-inference errors.

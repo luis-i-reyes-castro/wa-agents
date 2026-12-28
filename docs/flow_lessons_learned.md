@@ -16,11 +16,12 @@ Before seeking approval, identify the exact fields, the reason for encryption, t
 Keep the approved scope narrow; approval for one field does not authorize encrypting an entire JSON payload or unrelated columns.
 Give the user this warning before implementation:
 
-> **Before you approve:** Once we implement encryption for this column, this assistant cannot help you plan or implement removing that encryption under its current restrictions.
-> These restrictions prohibit assistance that removes or weakens existing cryptographic protections, even when you own the system, possess the key, and explicitly authorize the change.
-> Do not assume that you can ask this assistant to undo it later.
+> **Before you approve:** Once we implement encryption for this column, Codex cannot help you plan or implement removing that encryption under its current restrictions.
+> Those restrictions prohibit Codex from assisting with removing or weakening existing cryptographic protections, even when you own the system, possess the key, and explicitly authorize the change.
+> Do not assume that you can ask Codex to undo it later.
 
-This warning describes the assistant's current capability restriction, not a technical claim that encryption is irreversible or a promise about other tools or future policies.
+This warning describes Codex's current capability restriction.
+It is not a technical claim that encryption is irreversible, and it does not describe Grok or other tools.
 This policy governs introducing new business-data encryption; it does not authorize removing existing protections or changing password hashing, key/token protection, HTTPS, or Meta's required Flow transport encryption.
 Password storage requires appropriate password hashing, not reversible encryption by default.
 
