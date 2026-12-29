@@ -180,7 +180,7 @@ this schema and stay between two and four characters when practical.
 | `api_media` | Object-storage metadata for one inbound or outbound message. |
 | `api_statuses` | Delivery/read/failure status events for WhatsApp message IDs. |
 | `api_worker_configurations` | Poll intervals and retry budget for one API worker, keyed by server name. |
-| `case_handler_configurations` | Handler profile: key, stale-case hours, burst timing, and optional silence timeout. |
+| `case_handler_configurations` | Handler profile: key, stale-case hours, burst timing, optional silence timeout, and Flow session duration. |
 | `case_handler_routes` | Business-phone defaults and contact-specific routes to a handler configuration. |
 | `api_to_case_handler_queue` | Durable queue of inbound messages awaiting case-handler processing. |
 | `case_handler_contact_leases` | Expiring ownership leases that serialize work per contact. |
@@ -264,8 +264,10 @@ referenced business is deleted.
 | ------ | --------- |
 | `case_handler_configurations.id` | `case_handler_routes.handler_config` |
 
-`handler_key` is unique. Flow definitions still store their own application-level
-`handler_key` and do not reference this table.
+`handler_key` is unique.
+Flow definitions store their own application-level `handler_key` without a foreign key to this table.
+Session creation uses that key to read the optional positive `flow_expiration` interval, falling back to 24 hours when the configuration row or duration is absent.
+Configuration changes apply only to new sessions; existing `api_flow_sessions.expires_at` values are preserved.
 
 ## Level 1
 

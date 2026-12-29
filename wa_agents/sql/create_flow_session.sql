@@ -34,7 +34,21 @@ VALUES (
   @business,
   @contact,
   @case_handler_message,
-  now() + INTERVAL '24 hours',
+  now() + COALESCE(
+    (
+      SELECT
+        cfg.flow_expiration
+      FROM
+        wa_agents.case_handler_configurations AS cfg
+      JOIN
+        wa_agents.api_flows                   AS flow
+      ON
+        cfg.handler_key = flow.handler_key
+      WHERE
+        ( flow.id = @flow )
+    ),
+    INTERVAL '24 hours'
+  ),
   wa_agents.encrypt_text( @flow_token, @secret_key),
   @flow_token_hash,
   @session_state::JSONB

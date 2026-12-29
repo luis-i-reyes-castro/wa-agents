@@ -903,6 +903,11 @@ CREATE TABLE IF NOT EXISTS wa_agents.case_handler_configurations (
   */
   silence_timeout_minutes     SMALLINT  DEFAULT NULL,
   
+  /*
+  Flow session duration; NULL uses the 24-hour default when a session is created.
+  */
+  flow_expiration             INTERVAL  DEFAULT NULL,
+  
   CONSTRAINT case_handler_configurations_handler_key_unique
     UNIQUE ( handler_key ),
   
@@ -922,6 +927,12 @@ CREATE TABLE IF NOT EXISTS wa_agents.case_handler_configurations (
     CHECK (
       ( silence_timeout_minutes IS NULL ) OR
       ( silence_timeout_minutes > 0     )
+    ),
+
+  CONSTRAINT case_handler_configurations_flow_expiration_positive
+    CHECK (
+      ( flow_expiration IS NULL                 ) OR
+      ( flow_expiration >  INTERVAL '0 seconds' )
     )
 
 );

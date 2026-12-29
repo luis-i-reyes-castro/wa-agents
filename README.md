@@ -501,6 +501,7 @@ SET
 `case_stale_hours` replaces the handler class `DEFAULT_CASE_STALE_HOURS` value for queued WhatsApp work.
 `response_delay_seconds`, `max_response_delay_seconds`, and `burst_decay_minutes` are that handler's burst-score base, cap, and decay.
 `silence_timeout_minutes` is optional and applies to coexistence numbers; `NULL` disables echo silence.
+`flow_expiration` is an optional positive PostgreSQL interval for new Flow sessions; `NULL` keeps the 24-hour default.
 
 Message echoes put the selected handler into silence mode when that timeout is set.
 Each echo rolls the deadline to one full timeout after that echo is processed.
@@ -1080,6 +1081,24 @@ The schema stores:
 - expiring, single-user launch sessions, with the launch token encrypted and application state stored as `JSONB`;
 - plaintext endpoint request/response audits with idempotent retry replay; and
 - Meta Flow lifecycle, health, and error webhook events.
+
+Flow session creation reads `case_handler_configurations.flow_expiration` using the Flow definition's `handler_key`.
+A missing configuration row or a `NULL` duration uses 24 hours.
+For example, set a handler's new sessions to expire after 30 minutes:
+```sql
+UPDATE
+  wa_agents.case_handler_configurations
+SET
+  flow_expiration = INTERVAL '30 minutes',
+  updated_at      = now()
+WHERE
+  ( handler_key = 'support-handler' );
+```
+
+Set `flow_expiration = NULL` to restore the default; zero and negative intervals are rejected.
+Changes take effect on the next session creation without restarting the worker, and existing sessions retain their stored `expires_at`.
+For an existing database, apply `wa_agents/sql/.migrations/2026-12-28_01_flow_expiration.sql` before deploying the updated session-creation query.
+Apply the maintenance bootstrap first if the database does not yet have `wa_agents.migrations`.
 
 First, provision keys and create and register a draft:
 ```bash
