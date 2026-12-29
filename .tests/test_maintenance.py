@@ -318,14 +318,22 @@ END $tracked$;
             "\n", "\r\n",
         )
         self.path.write_bytes(source.encode("utf-8"))
-        migrate( DATABASE_URL, self.path)
-        migrate( DATABASE_URL, self.path)
-        self.assertEqual( self.db.execute(
-            "SELECT filename, sql FROM wa_agents.migrations"
-        ).fetchone(), ( self.path.name, source ))
-        self.path.write_bytes((source + "-- changed\r\n").encode("utf-8"))
-        with self.assertRaises(ValueError) :
+        self.assertIn( "applied. SQL saved", migrate( DATABASE_URL, self.path))
+        before = self.db.execute(
+            "SELECT xmin, filename, sql FROM wa_agents.migrations"
+        ).fetchone()
+        self.assertEqual( before[1:], ( self.path.name, source ))
+        
+        self.path.write_bytes((source + " ").encode("utf-8"))
+        with self.assertRaisesRegex( ValueError, "already applied, but the file differs") :
             migrate( DATABASE_URL, self.path)
+        
+        self.path.write_bytes(source.encode("utf-8"))
+        message = migrate( DATABASE_URL, self.path)
+        self.assertIn( "already applied. SQL matches exactly", message)
+        self.assertEqual( self.db.execute(
+            "SELECT xmin, filename, sql FROM wa_agents.migrations"
+        ).fetchone(), before)
 
     def test_failed_migration_rolls_back_without_record(self) -> None :
         
@@ -390,7 +398,9 @@ END $tracked$;
             futures = [
                 executor.submit( migrate, DATABASE_URL, self.path) for _ in range(2)
             ]
-            self.assertEqual( [ f.result() for f in futures ], [ None, None ])
+            messages = [ f.result() for f in futures ]
+            self.assertEqual( sum("SQL saved" in msg for msg in messages), 1)
+            self.assertEqual( sum("SQL matches exactly" in msg for msg in messages), 1)
         self.assertEqual( self.db.execute(
             "SELECT count(*) FROM wa_agents.migrations WHERE filename = 'test.sql'"
         ).fetchone()[0], 1)
@@ -404,7 +414,8 @@ END $tracked$;
         ).fetchone()
         self.assertEqual( before[2:], ( "test.sql", None ))
         self.db.execute(source)
-        migrate( DATABASE_URL, self.path)
+        message = migrate( DATABASE_URL, self.path)
+        self.assertIn( "already applied. Attached missing SQL", message)
         after = self.db.execute(
             "SELECT id, created_at, filename, sql FROM wa_agents.migrations"
         ).fetchone()
@@ -433,7 +444,7 @@ END $tracked$;
                 )
             else :
                 self.path.write_text("CREATE TABLE wa_agents.maintenance_test (id INT);")
-            with self.assertRaises(ValueError) :
+            with self.assertRaisesRegex( ValueError, "did not register 'test.sql'") :
                 migrate( DATABASE_URL, self.path)
             self.assertIsNone(self.db.execute(
                 "SELECT to_regclass('wa_agents.maintenance_test')"

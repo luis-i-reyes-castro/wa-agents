@@ -142,16 +142,21 @@ This works directly in a SQL editor without Python, even when the editor runs se
 Execute the entire block; failures roll back both the migration changes and its success record.
 Pure SQL execution leaves `wa_agents.migrations.sql` as `NULL`.
 
-The optional Python runner executes the same SQL file and then attaches its contents to the row recorded by that file:
+The optional Python runner checks the filename in the migration history under the same advisory lock used by standalone SQL.
 ```bash
 python -m wa_agents.maintenance migrate path/to/migration.sql
 ```
-The runner only updates the existing row's `sql` column with the exact UTF-8 file text; it does not insert filenames or decide whether the migration body should run.
-Python callers can pass `schema="public"` or another ledger schema to `migrate()`; the default and the package CLI remain `wa_agents`.
-SQL execution and the contents update commit in the same transaction.
-It rejects files that do not record their actual filename and rejects changes when different SQL contents are already stored.
-When a file was previously executed through pure SQL, the runner skips its body through the SQL guard and fills the previously null contents without changing its ID or execution timestamp.
-Those attached contents describe the supplied file; a filename-only record cannot prove which exact historical contents were executed.
+The CLI prints the outcome returned by `migrate()`.
+Python callers can pass `schema="public"` or another history schema to `migrate()`; the default and the package CLI remain `wa_agents`.
+
+- **New filename.** The runner executes the file and saves its exact UTF-8 text in the same transaction.
+  Failure to register the actual filename rolls back the migration.
+- **Already applied, exact match.** The runner reports success without executing the file or rewriting the row.
+- **Already applied, different contents.** The runner exits with status 1 and leaves the database unchanged.
+  Even a single space or a change in line endings counts as a difference.
+- **Already applied, filename only.** The runner fills the missing SQL without executing the file or changing the original ID or timestamp.
+  A filename-only record cannot prove which exact text was executed previously.
+
 Keep applied migration files unchanged and use a new filename for later changes.
 Both execution paths use the same transaction-scoped advisory lock, including when SQL-only and Python executions overlap.
 Migration files must consist of one transactional `DO` block: omit transaction-control statements such as `BEGIN`, `COMMIT`, and `ROLLBACK`; commands such as `VACUUM` and `CREATE INDEX CONCURRENTLY` are unsupported.

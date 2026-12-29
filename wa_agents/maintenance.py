@@ -94,6 +94,20 @@ WHERE
   {column} IS NOT NULL;
 """
 
+SQL_MIGRATIONS_TABLE_EXISTS = """
+SELECT
+  to_regclass(quote_ident(@schema) || '.migrations') IS NOT NULL;
+"""
+
+SQL_GET_MIGRATION_SQL = """
+SELECT
+  sql
+FROM
+  {schema}.migrations
+WHERE
+  filename = @filename;
+"""
+
 SQL_SET_MIGRATION_SQL = """
 SELECT
   set_config( 'wa_agents.migration_sql', @source, TRUE);
@@ -113,10 +127,7 @@ SET
   sql = @source
 WHERE
   ( filename = @filename ) AND
-  (
-    ( sql IS NULL   ) OR
-    ( sql = @source )
-  );
+  ( sql IS NULL );
 """
 
 
@@ -300,12 +311,11 @@ def migrate(
     database_url : str,
     path         : Path, *,
     schema       : str = "wa_agents",
-) -> None :
+) -> str :
     """
-    Execute a self-recording migration and attach its exact UTF-8 text in one transaction.
-    The SQL file owns duplicate detection and filename insertion, including during bootstrap.
-    Reject missing filename records and changes to SQL text already stored for that filename.
-    The schema selects the history table; the SQL file must record into that same table.
+    Return whether the migration was applied, skipped or had its missing SQL attached.
+    The file must register its own filename in the selected schema's migrations table.
+    Reject any change to previously recorded UTF-8 text, including whitespace.
     """
     source = path.read_bytes().decode("utf-8")
     if not source.strip() :
@@ -316,15 +326,41 @@ def migrate(
         connect_timeout = 10,
         options         = CONNECTION_OPTIONS,
     ) as conn :
-        # SPI execution inside DO rejects transaction control, including inside CALL.
-        # Store the source transaction-locally so quotes and dollar tags need no rewriting.
+        
+        # Check history under the same lock as standalone SQL, including during bootstrap.
         conn.execute(
-            load_sql_script( sql_text = SQL_SET_MIGRATION_SQL),
-            { "source" : source },
+            load_sql_script( sql_text = SQL_LOCK_MAINTENANCE),
+            { "lock_id" : MAINTENANCE_LOCK },
         )
-        conn.execute(
-            load_sql_script( sql_text = SQL_EXECUTE_MIGRATION_SQL),
-        )
+        table_exists = conn.execute(
+            load_sql_script( sql_text = SQL_MIGRATIONS_TABLE_EXISTS),
+            { "schema" : schema },
+        ).fetchone()[0]
+        record = None
+        if table_exists :
+            record = conn.execute(
+                load_sql_script( sql_text = SQL_GET_MIGRATION_SQL, schema = schema),
+                { "filename" : path.name },
+            ).fetchone()
+        
+        if record is None :
+            # SPI execution inside DO rejects transaction control, including inside CALL.
+            # Store the source transaction-locally so quotes and dollar tags need no rewriting.
+            conn.execute(
+                load_sql_script( sql_text = SQL_SET_MIGRATION_SQL),
+                { "source" : source },
+            )
+            conn.execute(load_sql_script( sql_text = SQL_EXECUTE_MIGRATION_SQL))
+        
+        elif record[0] == source :
+            return f"{path.name} already applied. SQL matches exactly. No changes made."
+        
+        elif record[0] is not None :
+            raise ValueError(
+                f"In {here()}: {path.name} already applied, but the file differs from "
+                f"the SQL stored in {schema}.migrations. Whitespace counts. No changes made."
+            )
+        
         updated = conn.execute(
             load_sql_script(
                 sql_text = SQL_UPDATE_MIGRATION_SQL,
@@ -334,9 +370,14 @@ def migrate(
         )
         if updated.rowcount != 1 :
             raise ValueError(
-                f"In {here()}: Migration did not record '{path.name}', "
-                "or its recorded SQL contents differ",
+                f"In {here()}: Migration did not register '{path.name}' with an empty "
+                f"SQL field in {schema}.migrations. Transaction rolled back."
             )
+    
+    if record is not None :
+        return f"{path.name} already applied. Attached missing SQL without reapplying."
+    
+    return f"{path.name} applied. SQL saved in {schema}.migrations."
 
 
 def main() -> None :
@@ -369,8 +410,7 @@ def main() -> None :
     try :
         database_url = get_database_url()
         if args.command == "migrate" :
-            migrate( database_url, args.file)
-            print("Migration recorded; SQL contents saved.")
+            print(migrate( database_url, args.file))
             return
         
         # Refuse getpass's echoed-input fallback, including redirected stdin.
